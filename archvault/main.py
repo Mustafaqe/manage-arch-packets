@@ -8,11 +8,12 @@ import sys
 import threading
 import time
 import webbrowser
-from typing import Callable
+from typing import Any, Callable
 
 from werkzeug.serving import make_server
 
 from .db import Database
+from .scale import detect_system_scale
 from .server import create_app
 
 
@@ -42,14 +43,32 @@ def main(argv: list[str] | None = None) -> int:
     db = Database()
 
     pick_cb_holder: dict[str, Callable[[str], str] | None] = {"fn": None}
+    scale_info_holder: dict[str, Callable[[], dict[str, Any]] | None] = {"fn": None}
+    apply_scale_holder: dict[str, Callable[[dict[str, Any]], None] | None] = {"fn": None}
 
     def pick_proxy(mode: str) -> str:
         fn = pick_cb_holder.get("fn")
         return fn(mode) if fn else ""
 
+    def scale_info_proxy() -> dict[str, Any]:
+        fn = scale_info_holder.get("fn")
+        if fn is not None:
+            return fn()
+        info = detect_system_scale(probe_gsettings=True)
+        info["desktop_runtime"] = False
+        return info
+
+    def apply_scale_proxy(settings: dict[str, Any]) -> None:
+        fn = apply_scale_holder.get("fn")
+        if fn is not None:
+            fn(settings)
+
+    desktop_mode = not (args.browser or args.headless)
     flask_app = create_app(
         db=db,
-        pick_path_callback=None if (args.browser or args.headless) else pick_proxy,
+        pick_path_callback=pick_proxy if desktop_mode else None,
+        scale_info_callback=scale_info_proxy if desktop_mode else None,
+        apply_scale_callback=apply_scale_proxy if desktop_mode else None,
     )
     httpd = make_server("127.0.0.1", port, flask_app, threaded=True)
     server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -80,7 +99,19 @@ def main(argv: list[str] | None = None) -> int:
         def _register_picker(fn: Callable[[str], str]) -> None:
             pick_cb_holder["fn"] = fn
 
-        rc = run_desktop_window(url, port_ready_cb=_register_picker)
+        def _register_scale(
+            info_fn: Callable[[], dict[str, Any]],
+            apply_fn: Callable[[dict[str, Any]], None],
+        ) -> None:
+            scale_info_holder["fn"] = info_fn
+            apply_scale_holder["fn"] = apply_fn
+
+        rc = run_desktop_window(
+            url,
+            port_ready_cb=_register_picker,
+            scale_ready_cb=_register_scale,
+            get_settings_cb=db.get_settings,
+        )
         httpd.shutdown()
         return rc
     except Exception as exc:

@@ -9,6 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from .scale import (
+    DEFAULT_UI_SCALE,
+    DEFAULT_UI_SCALE_MODE,
+    normalize_ui_scale,
+    normalize_ui_scale_mode,
+)
+
 DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "archvault"
 DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "archvault.db"
 
@@ -17,6 +24,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "trash_on_remove": True,
     "auto_desktop_for_gui": True,
     "opt_base_dir": str(Path.home() / ".local" / "opt"),
+    "ui_scale_mode": DEFAULT_UI_SCALE_MODE,
+    "ui_scale": DEFAULT_UI_SCALE,
 }
 
 
@@ -123,16 +132,23 @@ class Database:
                 merged[row["key"]] = json.loads(row["value_json"])
             except json.JSONDecodeError:
                 pass
+        merged["ui_scale_mode"] = normalize_ui_scale_mode(merged.get("ui_scale_mode"))
+        merged["ui_scale"] = normalize_ui_scale(merged.get("ui_scale"))
         return merged
 
     def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
         with self.connect() as conn:
             for key, val in updates.items():
                 if key in DEFAULT_SETTINGS:
+                    clean_val = val
+                    if key == "ui_scale_mode":
+                        clean_val = normalize_ui_scale_mode(val)
+                    elif key == "ui_scale":
+                        clean_val = normalize_ui_scale(val)
                     conn.execute(
                         "INSERT INTO settings(key, value_json) VALUES (?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
-                        (key, json.dumps(val)),
+                        (key, json.dumps(clean_val)),
                     )
         return self.get_settings()
 

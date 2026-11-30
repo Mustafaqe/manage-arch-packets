@@ -132,3 +132,39 @@ def test_api_uninstall_lifecycle_and_refresh(tmp_path: Path, monkeypatch: pytest
     hist = client.get("/api/history").get_json()
     assert any(e["action"] == "bin_removed" and e["name"] == "sample-app" for e in hist["events"])
     assert hist["totals"]["bin_removed"] >= 1
+
+
+def test_api_ui_scale_endpoints_and_callbacks(tmp_path: Path) -> None:
+    db = Database(tmp_path / "scale_api.db")
+    applied_calls: list[dict[str, object]] = []
+    app = create_app(
+        db=db,
+        scale_info_callback=lambda: {
+            "display_scale": 1.25,
+            "text_scale": 1.15,
+            "main_scale": 1.44,
+            "auto_app_scale": 1.15,
+            "source": "qt-screen",
+            "desktop_runtime": True,
+        },
+        apply_scale_callback=lambda s: applied_calls.append(dict(s)),
+    )
+    client = app.test_client()
+
+    scale_res = client.get("/api/system/scale")
+    assert scale_res.status_code == 200
+    scale_data = scale_res.get_json()
+    assert scale_data["mode"] == "auto"
+    assert scale_data["effective_scale"] == 1.15
+    assert scale_data["main_scale"] == 1.44
+    assert scale_data["desktop_runtime"] is True
+
+    upd_res = client.post("/api/settings", json={"ui_scale_mode": "manual", "ui_scale": 1.3})
+    assert upd_res.status_code == 200
+    assert upd_res.get_json()["ui_scale"] == 1.3
+    assert len(applied_calls) == 1
+    assert applied_calls[0]["ui_scale_mode"] == "manual"
+
+    after_res = client.get("/api/system/scale").get_json()
+    assert after_res["mode"] == "manual"
+    assert after_res["effective_scale"] == 1.3

@@ -18,15 +18,16 @@ Project context and engineering conventions for **ArchVault** (`Manage-packtes-m
 - `archvault/__init__.py` — Version and app identity constants (`APP_NAME`, `APP_ID`).
 - `archvault/__main__.py` — Module entry point (`python3 -m archvault`).
 - `archvault/main.py` — CLI parser (`--browser`, `--headless`, `--port`), localhost `werkzeug` server bootstrap, and Qt window launch.
-- `archvault/desktop_window.py` — `PyQt6` window (`_DropWebView` for Dolphin drag-drop paths, `_DialogBridge` for native `QFileDialog`, `_ExternalSafePage` opening external links via `xdg-open`).
+- `archvault/desktop_window.py` — `PyQt6` window (`_DropWebView` for Dolphin drag-drop paths, `_DialogBridge` for native `QFileDialog`, `_ScaleBridge` for `QWebEngineView` UI zoom & live screen DPI tracking, `_ExternalSafePage` opening external links via `xdg-open`).
+- `archvault/scale.py` — UI scale normalization, KDE/desktop main scale detection (`kwinoutputconfig.json`, `kdeglobals`, `kcmfonts`, Qt screen DPR/DPI), and effective scale resolution.
 - `archvault/db.py` — `Database` class managing `tracked_apps`, `events`, `snapshots`, `custom_sources`, and `settings` tables.
 - `archvault/scanners.py` — Read-only scanners for `pacman`/`cachyos`, `aur` (`yay`), `flatpak`, `cargo`, `uv`, `pipx`, `npm`, `go`, `~/.local/bin`, `/usr/local/bin`, `~/.local/opt`, `/opt`, `.desktop` apps, `/var/log/pacman.log` history, and update checks.
 - `archvault/installers.py` — `JobManager` (async SSE job runner), `curl` URL/GitHub Release/script inspector, archive extraction, `install_to_bin`, `manage_bin_action`, Freedesktop Trash (`move_to_trash`), `preview_uninstall`, `execute_uninstall_job`, orphan cleanup, and `yay`/`pacman` search & install.
-- `archvault/server.py` — Flask routes (`/api/inventory`, `/api/history`, `/api/curl/*`, `/api/bin/*`, `/api/uninstall/*`, `/api/pacman/*`, `/api/jobs/<id>/stream`, `/api/export`, etc.) and cached inventory invalidation.
+- `archvault/server.py` — Flask routes (`/api/inventory`, `/api/history`, `/api/system/scale`, `/api/curl/*`, `/api/bin/*`, `/api/uninstall/*`, `/api/pacman/*`, `/api/jobs/<id>/stream`, `/api/export`, etc.) and cached inventory invalidation.
 - `archvault/static/` — `index.html`, `styles.css`, `app.js` (inline SVG charts, sortable/responsive tables, native `<dialog>` modals, `popover="manual"` toasts).
 - `archvault/assets/archvault.svg` — Application icon.
 - `scripts/install-desktop.sh` — Installs `~/.local/bin/archvault`, SVG icon, and validated `.desktop` entry.
-- `tests/` — Pytest suite (`test_db.py`, `test_scanners.py`, `test_installers.py`, `test_server.py`).
+- `tests/` — Pytest suite (`test_db.py`, `test_scale.py`, `test_scanners.py`, `test_installers.py`, `test_server.py`).
 
 ## Key Invariants & Safety Rules
 

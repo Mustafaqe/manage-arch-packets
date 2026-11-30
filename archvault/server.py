@@ -14,6 +14,7 @@ from typing import Any, Callable
 from flask import Flask, Response, jsonify, request, send_from_directory, stream_with_context
 
 from .db import Database
+from .scale import detect_system_scale, resolve_scale_state
 from .installers import (
     STAGING_DIR,
     JobManager,
@@ -39,11 +40,23 @@ STATIC_DIR = Path(__file__).parent / "static"
 def create_app(
     db: Database | None = None,
     pick_path_callback: Callable[[str], str] | None = None,
+    scale_info_callback: Callable[[], dict[str, Any]] | None = None,
+    apply_scale_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> Flask:
     """Create and configure the Flask application."""
     app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
     database = db or Database()
     jobs = JobManager()
+
+    def get_scale_payload() -> dict[str, Any]:
+        settings = database.get_settings()
+        if scale_info_callback is not None:
+            sys_info = scale_info_callback()
+            desktop_runtime = bool(sys_info.get("desktop_runtime", True))
+        else:
+            sys_info = detect_system_scale(probe_gsettings=True)
+            desktop_runtime = False
+        return resolve_scale_state(settings, sys_info, desktop_runtime=desktop_runtime)
 
     cache_lock = threading.Lock()
     inventory_cache: dict[str, Any] = {"data": None, "gen": 0}
@@ -93,6 +106,7 @@ def create_app(
             {
                 **data,
                 "settings": database.get_settings(),
+                "system_scale": get_scale_payload(),
             }
         )
 
@@ -170,7 +184,13 @@ def create_app(
     def api_update_settings() -> Response:
         body = request.get_json(silent=True) or {}
         updated = database.update_settings(body)
+        if apply_scale_callback is not None:
+            apply_scale_callback(updated)
         return jsonify(updated)
+
+    @app.get("/api/system/scale")
+    def api_system_scale() -> Response:
+        return jsonify(get_scale_payload())
 
     @app.get("/api/custom-sources")
     def api_list_custom_sources() -> Response:

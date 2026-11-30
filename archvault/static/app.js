@@ -21,6 +21,17 @@ const state = {
   settings: {
     default_bin_dir: "~/.local/bin",
     trash_on_remove: true,
+    ui_scale_mode: "auto",
+    ui_scale: 1.0,
+  },
+  systemScale: {
+    display_scale: 1.0,
+    text_scale: 1.0,
+    main_scale: 1.0,
+    auto_app_scale: 1.0,
+    effective_scale: 1.0,
+    desktop_runtime: Boolean(window.__archvaultDesktop),
+    source: "default",
   },
   pkgFilter: "all",
   pkgQuery: "",
@@ -95,20 +106,27 @@ async function apiJson(url, opts = {}) {
 }
 
 // ---------- Persistent Toast Notifications (popover="manual" + live region fallback) ----------
-function showToast(message, variant = "info", durationMs = 4500) {
+function showToast(message, variant = "info", durationMs = 4500, { dedupeKey = null } = {}) {
   const region = document.getElementById("toast-region");
   const openModal = document.querySelector("dialog:modal");
   if (openModal) {
     // Do not surface toasts behind modal dialogs; announce after or silently skip if modal active
     setTimeout(() => {
-      if (!document.querySelector("dialog:modal")) showToast(message, variant, durationMs);
+      if (!document.querySelector("dialog:modal")) showToast(message, variant, durationMs, { dedupeKey });
     }, 600);
     return;
+  }
+
+  if (dedupeKey) {
+    for (const prev of region.querySelectorAll(`[data-toast-key="${dedupeKey}"]`)) {
+      prev.remove();
+    }
   }
 
   const toast = el("div", {
     class: `toast-item toast-${variant}`,
     popover: "manual",
+    dataset: dedupeKey ? { toastKey: dedupeKey } : {},
   });
   const msgSpan = el("span", { text: message });
   const closeBtn = el("button", {
@@ -256,6 +274,238 @@ function setupThemeControl() {
   updateUI();
 }
 
+// ---------- UI Scale Controller (Auto/System + Manual + Shortcuts) ----------
+const MIN_UI_SCALE = 0.7;
+const MAX_UI_SCALE = 2.0;
+
+function clampUiScale(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 1.0;
+  return Math.round(Math.max(MIN_UI_SCALE, Math.min(MAX_UI_SCALE, n)) * 100) / 100;
+}
+
+function isDesktopRuntime() {
+  return Boolean(window.__archvaultDesktop || state.systemScale?.desktop_runtime);
+}
+
+function getEffectiveUiScale() {
+  if (state.settings.ui_scale_mode === "manual") {
+    return clampUiScale(state.settings.ui_scale);
+  }
+  return clampUiScale(state.systemScale?.auto_app_scale ?? 1.0);
+}
+
+function syncScaleSliderVisual(slider, pctValue) {
+  if (!slider) return;
+  slider.value = String(pctValue);
+  slider.setAttribute("aria-valuetext", `${pctValue}%`);
+  slider.style.setProperty("--attr-min", slider.min || "70");
+  slider.style.setProperty("--attr-max", slider.max || "200");
+  slider.style.setProperty("--control-value", String(pctValue));
+}
+
+function applyScaleToClient() {
+  const mode = state.settings.ui_scale_mode === "manual" ? "manual" : "auto";
+  const effective = getEffectiveUiScale();
+  if (isDesktopRuntime()) {
+    document.documentElement.style.fontSize = "";
+  } else if (mode === "auto" && Math.abs(effective - 1.0) < 0.005) {
+    document.documentElement.style.fontSize = "";
+  } else {
+    document.documentElement.style.fontSize = `${Math.round(effective * 100)}%`;
+  }
+}
+
+function syncScaleUI() {
+  const mode = state.settings.ui_scale_mode === "manual" ? "manual" : "auto";
+  const manualScale = clampUiScale(state.settings.ui_scale);
+  const sysMain = Number(state.systemScale?.main_scale || 1.0);
+  const sysDisp = Number(state.systemScale?.display_scale || 1.0);
+  const sysText = Number(state.systemScale?.text_scale || 1.0);
+  const effective = getEffectiveUiScale();
+  const effectivePct = Math.round(effective * 100);
+  const mainPct = Math.round(sysMain * 100);
+  const dispPct = Math.round(sysDisp * 100);
+  const textPct = Math.round(sysText * 100);
+
+  const autoBtn = document.getElementById("scale-btn-auto");
+  if (autoBtn) {
+    autoBtn.textContent = `Auto (System ${mainPct}%)`;
+    autoBtn.setAttribute("aria-pressed", mode === "auto" ? "true" : "false");
+  }
+
+  for (const btn of document.querySelectorAll("[data-scale-preset]")) {
+    const presetVal = clampUiScale(btn.dataset.scalePreset);
+    const active = mode === "manual" && Math.abs(manualScale - presetVal) < 0.015;
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  const slider = document.getElementById("setting-ui-scale-range");
+  const out = document.getElementById("setting-ui-scale-value");
+  const hint = document.getElementById("setting-ui-scale-hint");
+  const displayPct = mode === "manual" ? Math.round(manualScale * 100) : effectivePct;
+  syncScaleSliderVisual(slider, displayPct);
+  if (out) out.textContent = `${displayPct}%`;
+  if (hint) {
+    hint.textContent =
+      mode === "auto"
+        ? `Following main system scale: ${mainPct}% (Display ${dispPct}% · Text ${textPct}%). Shortcuts: Ctrl + / Ctrl - / Ctrl 0`
+        : `Manual scale: ${displayPct}% (Main system scale: ${mainPct}%). Shortcuts: Ctrl + / Ctrl - / Ctrl 0`;
+  }
+}
+
+async function setScalePreference(mode, scaleValue, { persist = true, announce = false } = {}) {
+  const cleanMode = mode === "manual" ? "manual" : "auto";
+  const cleanScale = clampUiScale(scaleValue ?? state.settings.ui_scale ?? 1.0);
+  state.settings.ui_scale_mode = cleanMode;
+  state.settings.ui_scale = cleanScale;
+  try {
+    localStorage.setItem("ui-scale-mode", cleanMode);
+    localStorage.setItem("ui-scale", String(cleanScale));
+  } catch {}
+
+  applyScaleToClient();
+  syncScaleUI();
+
+  if (announce) {
+    const label =
+      cleanMode === "auto"
+        ? `UI scale: Auto (System ${Math.round((state.systemScale?.main_scale || 1.0) * 100)}%)`
+        : `UI scale: ${Math.round(cleanScale * 100)}%`;
+    showToast(label, "info", 2200, { dedupeKey: "ui-scale" });
+  }
+
+  if (persist) {
+    try {
+      const updated = await apiJson("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ui_scale_mode: cleanMode, ui_scale: cleanScale }),
+      });
+      state.settings = { ...state.settings, ...updated };
+    } catch (err) {
+      showToast(`Failed saving UI scale: ${err.message}`, "error");
+    }
+  }
+}
+
+function stepUiScale(delta) {
+  const base = getEffectiveUiScale();
+  const next = clampUiScale(Math.round((base + delta) * 20) / 20);
+  setScalePreference("manual", next, { persist: true, announce: true });
+}
+
+function resetUiScale() {
+  setScalePreference("auto", state.systemScale?.auto_app_scale || 1.0, { persist: true, announce: true });
+}
+
+async function refreshSystemScale() {
+  try {
+    const info = await apiJson("/api/system/scale");
+    state.systemScale = info;
+    applyScaleToClient();
+    syncScaleUI();
+  } catch {
+    // Non-fatal during startup or background refresh
+  }
+}
+
+function setupScaleControl() {
+  const autoBtn = document.getElementById("scale-btn-auto");
+  const resetBtn = document.getElementById("btn-scale-reset");
+  const slider = document.getElementById("setting-ui-scale-range");
+  const out = document.getElementById("setting-ui-scale-value");
+
+  // Restore cached local scale immediately when opening in browser mode
+  try {
+    const savedMode = localStorage.getItem("ui-scale-mode");
+    const savedVal = parseFloat(localStorage.getItem("ui-scale") || "1");
+    if (savedMode === "auto" || savedMode === "manual") {
+      state.settings.ui_scale_mode = savedMode;
+    }
+    if (Number.isFinite(savedVal)) {
+      state.settings.ui_scale = clampUiScale(savedVal);
+    }
+  } catch {}
+
+  if (autoBtn) {
+    autoBtn.addEventListener("click", () => {
+      setScalePreference("auto", state.settings.ui_scale || 1.0, { persist: true, announce: false });
+    });
+  }
+  if (resetBtn) {
+    resetBtn.addEventListener("click", () => {
+      setScalePreference("auto", state.settings.ui_scale || 1.0, { persist: true, announce: false });
+    });
+  }
+  for (const btn of document.querySelectorAll("[data-scale-preset]")) {
+    btn.addEventListener("click", () => {
+      setScalePreference("manual", clampUiScale(btn.dataset.scalePreset), { persist: true, announce: false });
+    });
+  }
+
+  if (slider) {
+    slider.addEventListener("input", () => {
+      const pct = Number(slider.value);
+      syncScaleSliderVisual(slider, pct);
+      if (out) out.textContent = `${pct}%`;
+    });
+    slider.addEventListener("change", () => {
+      const pct = Number(slider.value);
+      setScalePreference("manual", pct / 100, { persist: true, announce: false });
+    });
+  }
+
+  window.archvaultStepScale = (delta) => stepUiScale(Number(delta));
+  window.archvaultResetScale = () => resetUiScale();
+  window.archvaultOnSystemScaleChanged = (info) => {
+    if (info && typeof info === "object") {
+      state.systemScale = { ...state.systemScale, ...info };
+      applyScaleToClient();
+      syncScaleUI();
+    }
+  };
+
+  document.addEventListener("keydown", (e) => {
+    if (isDesktopRuntime()) return;
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    if (e.key === "+" || e.key === "=" || e.code === "Equal" || e.code === "NumpadAdd") {
+      e.preventDefault();
+      stepUiScale(0.1);
+    } else if (e.key === "-" || e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract") {
+      e.preventDefault();
+      stepUiScale(-0.1);
+    } else if (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0") {
+      e.preventDefault();
+      resetUiScale();
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    if (!isDesktopRuntime() && state.settings.ui_scale_mode === "auto") {
+      refreshSystemScale();
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !isDesktopRuntime() && state.settings.ui_scale_mode === "auto") {
+      refreshSystemScale();
+    }
+  });
+  window.addEventListener("storage", (e) => {
+    if (e.key === "ui-scale-mode" || e.key === "ui-scale") {
+      try {
+        state.settings.ui_scale_mode = localStorage.getItem("ui-scale-mode") === "manual" ? "manual" : "auto";
+        state.settings.ui_scale = clampUiScale(localStorage.getItem("ui-scale") || 1.0);
+      } catch {}
+      applyScaleToClient();
+      syncScaleUI();
+    }
+  });
+
+  applyScaleToClient();
+  syncScaleUI();
+}
+
 // ---------- Navigation ----------
 const VIEW_TITLES = {
   overview: ["Overview & Visuals", "Unified inventory across Pacman, Yay/AUR, Flatpak, Toolchains, Bin & Curl"],
@@ -287,7 +537,10 @@ async function loadInventory(refresh = false, { silent = false } = {}) {
   try {
     const data = await apiJson(`/api/inventory${refresh ? "?refresh=1" : ""}`);
     state.inventory = data;
-    state.settings = data.settings || state.settings;
+    state.settings = { ...state.settings, ...(data.settings || {}) };
+    if (data.system_scale) {
+      state.systemScale = data.system_scale;
+    }
     syncSettingsUI();
     renderAllViews();
     if (refresh && !silent) showToast("All sources rescanned.", "success");
@@ -325,6 +578,13 @@ function syncSettingsUI() {
   if (setSel) setSel.value = displayDefault;
   const trashChk = document.getElementById("setting-trash-remove");
   if (trashChk) trashChk.checked = Boolean(state.settings.trash_on_remove);
+
+  try {
+    localStorage.setItem("ui-scale-mode", state.settings.ui_scale_mode === "manual" ? "manual" : "auto");
+    localStorage.setItem("ui-scale", String(clampUiScale(state.settings.ui_scale)));
+  } catch {}
+  applyScaleToClient();
+  syncScaleUI();
 }
 
 function renderAllViews() {
@@ -414,7 +674,7 @@ function renderSourceDonut(bySource, total) {
   const cy = 90;
   const r = 66;
   const circ = 2 * Math.PI * r;
-  const svg = svgEl("svg", { width: size, height: size, viewBox: `0 0 ${size} ${size}`, role: "img", "aria-label": "Packages by source donut chart" });
+  const svg = svgEl("svg", { class: "donut-svg", viewBox: `0 0 ${size} ${size}`, role: "img", "aria-label": "Packages by source donut chart" });
   svg.append(svgEl("circle", { cx, cy, r, fill: "none", stroke: "var(--surface-2)", "stroke-width": 22 }));
 
   let offset = 0;
@@ -1521,7 +1781,7 @@ async function renderCurlScriptPreviewFlow(info) {
         ])
       : el("div", { class: "badge badge-bin", text: "No sudo / destructive patterns detected in static scan." });
 
-    const shellSel = el("select", { class: "select", style: "width:140px" }, [
+    const shellSel = el("select", { class: "select", style: "width:9.5rem" }, [
       el("option", { value: "bash", text: "Run with bash" }),
       el("option", { value: "sh", text: "Run with sh" }),
     ]);
@@ -1943,9 +2203,11 @@ function setupSettingsAndModals() {
       body: JSON.stringify({
         default_bin_dir: document.getElementById("setting-default-bin").value,
         trash_on_remove: document.getElementById("setting-trash-remove").checked,
+        ui_scale_mode: state.settings.ui_scale_mode,
+        ui_scale: state.settings.ui_scale,
       }),
     });
-    state.settings = updated;
+    state.settings = { ...state.settings, ...updated };
     syncSettingsUI();
     showToast("Preferences saved.", "success");
   });
@@ -2147,6 +2409,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupDialogFallbacks();
   setupFormValidationSync();
   setupThemeControl();
+  setupScaleControl();
   wireInteractions();
   setupCurlStudio();
   setupBinManager();

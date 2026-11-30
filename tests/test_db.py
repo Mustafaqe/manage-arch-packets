@@ -83,10 +83,25 @@ def test_settings_and_custom_sources(tmp_path: Path) -> None:
     db = Database(tmp_path / "cfg.db")
     defaults = db.get_settings()
     assert defaults["trash_on_remove"] is True
+    assert defaults["ui_scale_mode"] == "auto"
+    assert defaults["ui_scale"] == 1.0
 
-    updated = db.update_settings({"trash_on_remove": False, "default_bin_dir": "/usr/local/bin"})
+    updated = db.update_settings(
+        {
+            "trash_on_remove": False,
+            "default_bin_dir": "/usr/local/bin",
+            "ui_scale_mode": "manual",
+            "ui_scale": 1.35,
+        }
+    )
     assert updated["trash_on_remove"] is False
     assert updated["default_bin_dir"] == "/usr/local/bin"
+    assert updated["ui_scale_mode"] == "manual"
+    assert updated["ui_scale"] == 1.35
+
+    clamped = db.update_settings({"ui_scale": 9.9, "ui_scale_mode": "invalid"})
+    assert clamped["ui_scale"] == 2.0
+    assert clamped["ui_scale_mode"] == "auto"
 
     watch_dir = tmp_path / "apps"
     watch_dir.mkdir()
