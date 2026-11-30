@@ -11,25 +11,35 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from flask import Flask, Response, jsonify, request, send_from_directory, stream_with_context
+from flask import Flask, Response, jsonify, request, send_file, send_from_directory, stream_with_context
 
+from . import installers as _inst
 from .db import Database
 from .scale import detect_system_scale, resolve_scale_state
 from .installers import (
+    ICON_EXTENSIONS,
+    MAX_ICON_BYTES,
     STAGING_DIR,
     JobManager,
     clean_pacman_orphans_job,
     discover_executables_in_path,
+    discover_icons_in_path,
     execute_uninstall_job,
     fetch_curl_script_preview,
+    get_theme_icon_suggestions,
+    inspect_app_icon_context,
+    inspect_bin_icon_context,
     inspect_curl_input,
     install_pacman_aur_job,
     install_to_bin,
     manage_bin_action,
     preview_uninstall,
+    resolve_icon_asset,
     run_curl_script_job,
     sanitize_cmd_name,
     search_pacman_aur_packages,
+    set_app_icon,
+    set_bin_icon,
     stage_curl_download_job,
 )
 from .scanners import check_available_updates, detect_file_kind, parse_pacman_history, scan_all
@@ -257,6 +267,25 @@ def create_app(
         )
         return jsonify({"job_id": job.id})
 
+    @app.get("/api/icon")
+    def api_get_icon() -> Response:
+        spec = (request.args.get("spec") or "").strip()
+        resolved = resolve_icon_asset(spec)
+        if not resolved:
+            return Response("Icon not found", status=404)
+        icon_path, mime, is_gz = resolved
+        resp = send_file(str(icon_path), mimetype=mime, max_age=60)
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        if mime == "image/svg+xml":
+            resp.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'"
+        if is_gz:
+            resp.headers["Content-Encoding"] = "gzip"
+        return resp
+
+    @app.get("/api/icon/suggestions")
+    def api_icon_suggestions() -> Response:
+        return jsonify({"icons": get_theme_icon_suggestions()})
+
     @app.post("/api/bin/inspect-local")
     def api_bin_inspect_local() -> tuple[Response, int] | Response:
         body = request.get_json(silent=True) or {}
@@ -268,6 +297,7 @@ def create_app(
             return jsonify({"error": f"Path not found: {p}"}), 404
         kind = detect_file_kind(p)
         cands = discover_executables_in_path(p) if p.is_dir() else []
+        icon_cands = discover_icons_in_path(p, preferred_name=p.name) if p.is_dir() else []
         return jsonify(
             {
                 "path": str(p),
@@ -276,6 +306,7 @@ def create_app(
                 "is_dir": p.is_dir(),
                 "suggested_cmd": sanitize_cmd_name(cands[0]["suggested_cmd"] if cands else p.name),
                 "candidates": cands,
+                "icon_candidates": icon_cands,
             }
         )
 
@@ -286,7 +317,7 @@ def create_app(
         f = request.files["file"]
         if not f.filename:
             return jsonify({"error": "Missing filename."}), 400
-        stage_dir = STAGING_DIR / f"upload-{uuid.uuid4().hex[:8]}"
+        stage_dir = _inst.STAGING_DIR / f"upload-{uuid.uuid4().hex[:8]}"
         stage_dir.mkdir(parents=True, exist_ok=True)
         safe_name = Path(f.filename).name
         dest = stage_dir / safe_name
@@ -300,6 +331,29 @@ def create_app(
                 "suggested_cmd": sanitize_cmd_name(safe_name),
             }
         )
+
+    @app.post("/api/bin/upload-icon")
+    def api_bin_upload_icon() -> tuple[Response, int] | Response:
+        if "file" not in request.files:
+            return jsonify({"error": "No icon file uploaded."}), 400
+        f = request.files["file"]
+        if not f.filename:
+            return jsonify({"error": "Missing icon filename."}), 400
+        safe_name = Path(f.filename).name
+        ext = Path(safe_name).suffix.lower()
+        if ext not in ICON_EXTENSIONS:
+            return jsonify(
+                {"error": f"Unsupported icon format '{ext}'. Supported: {', '.join(ICON_EXTENSIONS)}"}
+            ), 400
+        stage_dir = _inst.STAGING_DIR / f"icon-{uuid.uuid4().hex[:8]}"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        dest = stage_dir / safe_name
+        f.save(dest)
+        if dest.stat().st_size > MAX_ICON_BYTES:
+            dest.unlink(missing_ok=True)
+            return jsonify({"error": "Icon file exceeds the 16 MiB size limit."}), 400
+        os.chmod(dest, 0o644)
+        return jsonify({"path": str(dest), "name": safe_name})
 
     @app.post("/api/bin/install")
     def api_bin_install() -> tuple[Response, int] | Response:
@@ -320,6 +374,7 @@ def create_app(
                 terminal_app=bool(body.get("terminal_app", False)),
                 opt_folder_name=body.get("opt_folder_name", ""),
                 extracted_root=body.get("extracted_root", ""),
+                icon=body.get("icon", ""),
             )
             invalidate_cache()
             return jsonify(res)
@@ -336,6 +391,83 @@ def create_app(
                 action=body["action"],
                 new_name=body.get("new_name", ""),
                 target_bin_dir=body.get("target_bin_dir", ""),
+                create_desktop=bool(body.get("create_desktop", False)),
+                icon=body.get("icon", ""),
+                app_name=body.get("app_name", ""),
+                terminal_app=body.get("terminal_app") if "terminal_app" in body else None,
+                desktop_file=body.get("desktop_file", ""),
+            )
+            invalidate_cache()
+            return jsonify(res)
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.post("/api/bin/icon-inspect")
+    def api_bin_icon_inspect() -> tuple[Response, int] | Response:
+        body = request.get_json(silent=True) or {}
+        bin_path = (body.get("bin_path") or "").strip()
+        if not bin_path:
+            return jsonify({"error": "bin_path is required."}), 400
+        try:
+            return jsonify(inspect_bin_icon_context(database, bin_path))
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.post("/api/bin/icon")
+    def api_bin_icon() -> tuple[Response, int] | Response:
+        body = request.get_json(silent=True) or {}
+        bin_path = (body.get("bin_path") or "").strip()
+        if not bin_path:
+            return jsonify({"error": "bin_path is required."}), 400
+        try:
+            res = set_bin_icon(
+                db=database,
+                bin_path=bin_path,
+                icon=body.get("icon", ""),
+                app_name=body.get("app_name", ""),
+                create_desktop=bool(body.get("create_desktop", True)),
+                terminal_app=body.get("terminal_app") if "terminal_app" in body else None,
+                desktop_file=body.get("desktop_file", ""),
+            )
+            invalidate_cache()
+            return jsonify(res)
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.post("/api/app/icon-inspect")
+    def api_app_icon_inspect() -> tuple[Response, int] | Response:
+        body = request.get_json(silent=True) or {}
+        app_id = (body.get("app_id") or "").strip()
+        if not app_id:
+            return jsonify({"error": "app_id is required."}), 400
+        inv = get_inventory()
+        item = next((i for i in inv.get("items", []) if i["id"] == app_id), None)
+        if item is None:
+            return jsonify({"error": f"App not found in inventory: {app_id}"}), 404
+        try:
+            return jsonify(inspect_app_icon_context(database, app_id, item))
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.post("/api/app/icon")
+    def api_app_icon() -> tuple[Response, int] | Response:
+        body = request.get_json(silent=True) or {}
+        app_id = (body.get("app_id") or "").strip()
+        if not app_id:
+            return jsonify({"error": "app_id is required."}), 400
+        inv = get_inventory()
+        item = next((i for i in inv.get("items", []) if i["id"] == app_id), None)
+        if item is None:
+            return jsonify({"error": f"App not found in inventory: {app_id}"}), 404
+        try:
+            res = set_app_icon(
+                db=database,
+                app_id=app_id,
+                item=item,
+                icon=body.get("icon", ""),
+                app_name=body.get("app_name", ""),
+                create_desktop=bool(body.get("create_desktop", True)),
+                terminal_app=body.get("terminal_app") if "terminal_app" in body else None,
             )
             invalidate_cache()
             return jsonify(res)
@@ -345,23 +477,47 @@ def create_app(
     @app.post("/api/system/pick-path")
     def api_pick_path() -> Response:
         body = request.get_json(silent=True) or {}
-        mode = body.get("mode", "file")  # 'file' or 'dir'
+        mode = body.get("mode", "file")  # 'file', 'dir', or 'icon'
         if pick_path_callback is not None:
             chosen = pick_path_callback(mode)
-            return jsonify({"path": chosen})
+            return jsonify({"path": chosen, "available": True})
 
         chosen = ""
+        available = False
+        start_dir = str(Path.home() / "Pictures") if mode == "icon" and (Path.home() / "Pictures").is_dir() else str(Path.home())
         if shutil.which("kdialog"):
-            args = ["kdialog", "--getexistingdirectory" if mode == "dir" else "--getopenfilename", str(Path.home())]
+            available = True
+            if mode == "dir":
+                args = ["kdialog", "--getexistingdirectory", str(Path.home())]
+            elif mode == "icon":
+                args = [
+                    "kdialog",
+                    "--getopenfilename",
+                    start_dir,
+                    "*.svg *.svgz *.png *.jpg *.jpeg *.webp *.ico *.xpm |Image & Icon Files",
+                ]
+            else:
+                args = ["kdialog", "--getopenfilename", str(Path.home())]
             res = subprocess.run(args, capture_output=True, text=True, check=False)
             if res.returncode == 0:
                 chosen = res.stdout.strip()
         elif shutil.which("zenity"):
-            args = ["zenity", "--file-selection"] + (["--directory"] if mode == "dir" else [])
+            available = True
+            if mode == "dir":
+                args = ["zenity", "--file-selection", "--directory"]
+            elif mode == "icon":
+                args = [
+                    "zenity",
+                    "--file-selection",
+                    "--title=Select App Icon Image",
+                    "--file-filter=Image Files | *.svg *.svgz *.png *.jpg *.jpeg *.webp *.ico *.xpm",
+                ]
+            else:
+                args = ["zenity", "--file-selection"]
             res = subprocess.run(args, capture_output=True, text=True, check=False)
             if res.returncode == 0:
                 chosen = res.stdout.strip()
-        return jsonify({"path": chosen})
+        return jsonify({"path": chosen, "available": available})
 
     @app.post("/api/system/open-path")
     def api_open_path() -> tuple[Response, int] | Response:

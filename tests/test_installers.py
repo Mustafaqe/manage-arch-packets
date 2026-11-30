@@ -10,13 +10,16 @@ import pytest
 
 from archvault.db import Database
 from archvault.installers import (
+    discover_icons_in_path,
     execute_uninstall_job,
+    inspect_bin_icon_context,
     inspect_curl_input,
     install_to_bin,
     Job,
     manage_bin_action,
     preview_uninstall,
     sanitize_cmd_name,
+    set_bin_icon,
     validate_cmd_name,
 )
 
@@ -241,3 +244,97 @@ def test_uninstall_uv_pipx_cargo_bin_go_and_pacman_preview(tmp_path: Path, monke
     p2 = preview_uninstall(db, "pacman", "pacman:pkg", extra={"cascade": True})
     assert p2["blocked"] is False and p2["total_freed_bytes"] == 3072
     assert "-Rcns" in p2["command_preview"]
+
+
+def test_bin_icon_install_update_discovery_and_uninstall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+    import subprocess
+    import archvault.installers as inst
+
+    fake_home = tmp_path / "home"
+    bin_dir = fake_home / ".local" / "bin"
+    opt_dir = fake_home / ".local" / "opt"
+    apps_dir = fake_home / ".local" / "share" / "applications"
+    icons_dir = fake_home / ".local" / "share" / "icons" / "archvault"
+    bin_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(inst, "LOCAL_BIN_DIR", bin_dir)
+    monkeypatch.setattr(inst, "LOCAL_OPT_DIR", opt_dir)
+    monkeypatch.setattr(inst, "LOCAL_APPS_DIR", apps_dir)
+    monkeypatch.setattr(inst, "LOCAL_ICONS_DIR", icons_dir)
+    monkeypatch.setattr(inst, "STAGING_DIR", tmp_path / "staging")
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    db = Database(tmp_path / "icons.db")
+    db.update_settings({"default_bin_dir": str(bin_dir), "opt_base_dir": str(opt_dir)})
+
+    # 1. Discover icons inside a folder
+    app_bundle = tmp_path / "app_bundle"
+    (app_bundle / "icons").mkdir(parents=True)
+    (app_bundle / "favicon.png").write_bytes(b"\x89PNG" + b"\x00" * 100)
+    best_svg = app_bundle / "icons" / "mygui.svg"
+    best_svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"/>', encoding="utf-8")
+    discovered = discover_icons_in_path(app_bundle, preferred_name="mygui")
+    assert discovered[0]["abs_path"] == str(best_svg)
+
+    # 2. Install binary with custom SVG icon + .desktop entry
+    src_bin = tmp_path / "mygui"
+    src_bin.write_text("#!/usr/bin/env bash\necho gui\n", encoding="utf-8")
+    os.chmod(src_bin, 0o755)
+    res = install_to_bin(
+        db=db,
+        source_path=str(src_bin),
+        cmd_name="mygui",
+        bin_dir=str(bin_dir),
+        method="copy",
+        create_desktop=True,
+        icon=str(best_svg),
+    )
+    managed_svg = Path(res["icon"])
+    desk_path = Path(res["desktop_file"])
+    assert managed_svg.is_file() and managed_svg.parent == icons_dir
+    assert f"Icon={managed_svg}" in desk_path.read_text(encoding="utf-8")
+    if shutil.which("desktop-file-validate"):
+        val = subprocess.run(["desktop-file-validate", str(desk_path)], capture_output=True, text=True, check=False)
+        assert val.returncode == 0, val.stderr
+
+    # 3. Updating existing .desktop with a new PNG icon preserves extra keys and cleans old managed SVG
+    new_png = tmp_path / "logo.png"
+    new_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 80)
+    desk_path.write_text(
+        desk_path.read_text(encoding="utf-8") + "MimeType=text/plain;\n[Desktop Action New]\nName=New\nExec=mygui\n",
+        encoding="utf-8",
+    )
+    upd = set_bin_icon(db, res["bin_path"], icon=str(new_png))
+    managed_png = Path(upd["icon"])
+    assert managed_png.is_file() and managed_png.suffix == ".png"
+    assert not managed_svg.exists()
+    updated_text = desk_path.read_text(encoding="utf-8")
+    assert f"Icon={managed_png}" in updated_text
+    assert "MimeType=text/plain;" in updated_text
+    assert "[Desktop Action New]" in updated_text
+
+    # 4. Preview & uninstall cleans up managed icon too
+    prev = preview_uninstall(db, "bin", f"bin:{res['bin_path']}")
+    assert str(managed_png) in prev["paths"]
+    execute_uninstall_job(Job(id="jico", kind="uninstall", title="ico"), db, "bin", f"bin:{res['bin_path']}", {"trash": False})
+    assert not managed_png.exists()
+
+    # 5. Untracked manual binary in ~/.local/bin can get an icon + .desktop via set_bin_icon
+    manual_bin = bin_dir / "manual-cli"
+    manual_bin.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    os.chmod(manual_bin, 0o755)
+    m_res = manage_bin_action(db, str(manual_bin), "set_icon", icon=str(new_png), create_desktop=True, app_name="Manual Tool")
+    assert Path(m_res["desktop_file"]).is_file()
+    assert Path(m_res["icon"]).is_file()
+    ctx = inspect_bin_icon_context(db, str(manual_bin))
+    assert ctx["has_custom_icon"] is True
+    assert ctx["app_name"] == "Manual Tool"
+
+    # 6. Validation errors on unsupported extension or missing icon file
+    with pytest.raises(FileNotFoundError):
+        install_to_bin(db=db, source_path=str(src_bin), cmd_name="bad1", bin_dir=str(bin_dir), icon="/no/such/icon.png")
+    bad_txt = tmp_path / "not_icon.txt"
+    bad_txt.write_text("hi", encoding="utf-8")
+    with pytest.raises(ValueError):
+        set_bin_icon(db, str(manual_bin), icon=str(bad_txt))

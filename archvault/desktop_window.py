@@ -47,6 +47,16 @@ class _DialogBridge(QObject):
             start_dir = str(Path.home())
         if mode == "dir":
             chosen = QFileDialog.getExistingDirectory(self._parent, "Select Folder", str(Path.home()))
+        elif mode == "icon":
+            icon_start = str(Path.home() / "Pictures")
+            if not Path(icon_start).is_dir():
+                icon_start = start_dir
+            chosen, _ = QFileDialog.getOpenFileName(
+                self._parent,
+                "Select App Icon Image",
+                icon_start,
+                "Image & Icon Files (*.svg *.svgz *.png *.jpg *.jpeg *.webp *.ico *.xpm);;All Files (*)",
+            )
         else:
             chosen, _ = QFileDialog.getOpenFileName(
                 self._parent,

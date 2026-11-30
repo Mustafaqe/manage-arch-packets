@@ -752,7 +752,7 @@ def scan_bin_folders(db: Database, custom_dirs: list[dict[str, Any]] | None = No
     """Scan ~/.local/bin, /usr/local/bin, and custom bin folders."""
     path_dirs = _get_path_dirs()
     tracked_list = db.list_tracked_apps(include_removed=False)
-    tracked_by_bin = {t["bin_path"]: t for t in tracked_list}
+    tracked_by_bin = {t["bin_path"]: t for t in reversed(tracked_list)}
     desktop_map = _desktop_exec_map()
 
     scan_targets: list[tuple[str, Path, str]] = [
@@ -786,7 +786,28 @@ def scan_bin_folders(db: Database, custom_dirs: list[dict[str, Any]] | None = No
             if tracked and tracked.get("opt_dir") and Path(tracked["opt_dir"]).is_dir():
                 size_bytes = max(size_bytes, dir_size_bytes(Path(tracked["opt_dir"])))
 
-            desktops = desktop_map.get(str(entry), []) + desktop_map.get(entry.name, [])
+            desktops_raw = (
+                desktop_map.get(str(entry), [])
+                + (desktop_map.get(target, []) if target else [])
+                + desktop_map.get(entry.name, [])
+            )
+            desktops: list[dict[str, str]] = []
+            seen_desktops: set[str] = set()
+            for d_info in desktops_raw:
+                df = d_info.get("desktop_file", "")
+                if df and df not in seen_desktops:
+                    seen_desktops.add(df)
+                    desktops.append(d_info)
+
+            tracked_icon = (tracked.get("icon") or "").strip() if tracked else ""
+            desktop_icon = next(
+                (d.get("icon", "").strip() for d in desktops if d.get("icon", "").strip() and d.get("icon", "").strip() != "application-x-executable"),
+                "",
+            )
+            if not desktop_icon:
+                desktop_icon = next((d.get("icon", "").strip() for d in desktops if d.get("icon", "").strip()), "")
+            effective_icon = tracked_icon or desktop_icon
+            has_custom_icon = bool(effective_icon and effective_icon != "application-x-executable")
             health = "ok"
             health_reason = ""
             if kind == "broken-symlink":
@@ -839,6 +860,9 @@ def scan_bin_folders(db: Database, custom_dirs: list[dict[str, Any]] | None = No
                         "sha256": tracked.get("sha256", "") if tracked else "",
                         "opt_dir": tracked.get("opt_dir", "") if tracked else "",
                         "desktop_files": [d["desktop_file"] for d in desktops],
+                        "desktop_entries": desktops,
+                        "icon": effective_icon,
+                        "has_custom_icon": has_custom_icon,
                     },
                 }
             )
@@ -1088,6 +1112,20 @@ def scan_all(db: Database, sync_snapshots: bool = True) -> dict[str, Any]:
         + bin_items
         + opt_desktop_items
     )
+
+    # Merge custom icon overrides from the app_icons table
+    app_icons = db.list_app_icons()
+    for item in all_items:
+        override = app_icons.get(item["id"])
+        if override and override.get("icon"):
+            details = item.setdefault("details", {})
+            details["icon"] = override["icon"]
+            details["has_custom_icon"] = True
+            if override.get("desktop_file"):
+                existing_dfs = details.get("desktop_files") or []
+                if override["desktop_file"] not in existing_dfs:
+                    existing_dfs = [override["desktop_file"]] + existing_dfs
+                    details["desktop_files"] = existing_dfs
 
     if sync_snapshots:
         grouped: dict[str, dict[str, dict[str, Any]]] = {}

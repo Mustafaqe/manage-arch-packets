@@ -71,6 +71,7 @@ class Database:
                     target_path TEXT DEFAULT '',
                     opt_dir TEXT DEFAULT '',
                     desktop_file TEXT DEFAULT '',
+                    icon TEXT DEFAULT '',
                     size_bytes INTEGER DEFAULT 0,
                     metadata_json TEXT DEFAULT '{}',
                     status TEXT NOT NULL DEFAULT 'installed',
@@ -82,7 +83,13 @@ class Database:
                     ON tracked_apps(bin_path);
                 CREATE INDEX IF NOT EXISTS idx_tracked_status
                     ON tracked_apps(status);
-
+                """
+            )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(tracked_apps)").fetchall()}
+            if "icon" not in cols:
+                conn.execute("ALTER TABLE tracked_apps ADD COLUMN icon TEXT DEFAULT ''")
+            conn.executescript(
+                """
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp TEXT NOT NULL,
@@ -114,6 +121,15 @@ class Database:
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value_json TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS app_icons (
+                    app_id TEXT PRIMARY KEY,
+                    icon TEXT NOT NULL DEFAULT '',
+                    desktop_file TEXT NOT NULL DEFAULT '',
+                    app_name TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
                 );
                 """
             )
@@ -159,9 +175,9 @@ class Database:
                 """
                 INSERT INTO tracked_apps (
                     name, bin_name, source_type, install_method, source_url, sha256,
-                    version, bin_path, target_path, opt_dir, desktop_file, size_bytes,
+                    version, bin_path, target_path, opt_dir, desktop_file, icon, size_bytes,
                     metadata_json, status, installed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'installed', ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'installed', ?)
                 """,
                 (
                     data["name"],
@@ -175,6 +191,7 @@ class Database:
                     data.get("target_path", ""),
                     data.get("opt_dir", ""),
                     data.get("desktop_file", ""),
+                    data.get("icon", ""),
                     int(data.get("size_bytes", 0) or 0),
                     json.dumps(data.get("metadata", {})),
                     now,
@@ -223,6 +240,7 @@ class Database:
             "target_path",
             "opt_dir",
             "desktop_file",
+            "icon",
             "version",
             "size_bytes",
             "status",
@@ -383,3 +401,53 @@ class Database:
     def remove_custom_source(self, source_id: int) -> None:
         with self.connect() as conn:
             conn.execute("DELETE FROM custom_sources WHERE id = ?", (source_id,))
+
+    # ── App icon overrides ──────────────────────────────────────────────
+
+    def get_app_icon(self, app_id: str) -> dict[str, Any] | None:
+        """Return the custom icon override for an inventory app_id, or None."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM app_icons WHERE app_id = ?", (app_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_app_icon(
+        self,
+        app_id: str,
+        icon: str,
+        desktop_file: str = "",
+        app_name: str = "",
+        source: str = "",
+    ) -> dict[str, Any]:
+        """Upsert a custom icon override for any inventory item."""
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_icons (app_id, icon, desktop_file, app_name, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(app_id) DO UPDATE SET
+                    icon = excluded.icon,
+                    desktop_file = excluded.desktop_file,
+                    app_name = CASE WHEN excluded.app_name != '' THEN excluded.app_name ELSE app_icons.app_name END,
+                    source = CASE WHEN excluded.source != '' THEN excluded.source ELSE app_icons.source END,
+                    updated_at = excluded.updated_at
+                """,
+                (app_id, icon, desktop_file, app_name, source, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM app_icons WHERE app_id = ?", (app_id,)
+            ).fetchone()
+        return dict(row)
+
+    def remove_app_icon(self, app_id: str) -> None:
+        """Delete the custom icon override for an inventory item."""
+        with self.connect() as conn:
+            conn.execute("DELETE FROM app_icons WHERE app_id = ?", (app_id,))
+
+    def list_app_icons(self) -> dict[str, dict[str, Any]]:
+        """Return all custom icon overrides keyed by app_id."""
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM app_icons").fetchall()
+        return {row["app_id"]: dict(row) for row in rows}

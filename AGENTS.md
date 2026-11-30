@@ -12,6 +12,7 @@ Project context and engineering conventions for **ArchVault** (`Manage-packtes-m
   - SQLite DB: `~/.local/share/archvault/archvault.db`
   - Curl/upload staging: `~/.cache/archvault/staging/`
   - Installed launcher: `~/.local/bin/archvault` and `~/.local/share/applications/archvault.desktop`
+  - Managed bin app icons: `~/.local/share/icons/archvault/`
 
 ## Repository Layout
 
@@ -22,8 +23,8 @@ Project context and engineering conventions for **ArchVault** (`Manage-packtes-m
 - `archvault/scale.py` — UI scale normalization, KDE/desktop main scale detection (`kwinoutputconfig.json`, `kdeglobals`, `kcmfonts`, Qt screen DPR/DPI), and effective scale resolution.
 - `archvault/db.py` — `Database` class managing `tracked_apps`, `events`, `snapshots`, `custom_sources`, and `settings` tables.
 - `archvault/scanners.py` — Read-only scanners for `pacman`/`cachyos`, `aur` (`yay`), `flatpak`, `cargo`, `uv`, `pipx`, `npm`, `go`, `~/.local/bin`, `/usr/local/bin`, `~/.local/opt`, `/opt`, `.desktop` apps, `/var/log/pacman.log` history, and update checks.
-- `archvault/installers.py` — `JobManager` (async SSE job runner), `curl` URL/GitHub Release/script inspector, archive extraction, `install_to_bin`, `manage_bin_action`, Freedesktop Trash (`move_to_trash`), `preview_uninstall`, `execute_uninstall_job`, orphan cleanup, and `yay`/`pacman` search & install.
-- `archvault/server.py` — Flask routes (`/api/inventory`, `/api/history`, `/api/system/scale`, `/api/curl/*`, `/api/bin/*`, `/api/uninstall/*`, `/api/pacman/*`, `/api/jobs/<id>/stream`, `/api/export`, etc.) and cached inventory invalidation.
+- `archvault/installers.py` — `JobManager` (async SSE job runner), `curl` URL/GitHub Release/script inspector, archive extraction, `install_to_bin`, `manage_bin_action`, custom bin icon & `.desktop` management (`set_bin_icon`, `inspect_bin_icon_context`, `resolve_icon_asset`), Freedesktop Trash (`move_to_trash`), `preview_uninstall`, `execute_uninstall_job`, orphan cleanup, and `yay`/`pacman` search & install.
+- `archvault/server.py` — Flask routes (`/api/inventory`, `/api/history`, `/api/system/scale`, `/api/icon`, `/api/curl/*`, `/api/bin/*`, `/api/uninstall/*`, `/api/pacman/*`, `/api/jobs/<id>/stream`, `/api/export`, etc.) and cached inventory invalidation.
 - `archvault/static/` — `index.html`, `styles.css`, `app.js` (inline SVG charts, sortable/responsive tables, native `<dialog>` modals, `popover="manual"` toasts).
 - `archvault/assets/archvault.svg` — Application icon.
 - `scripts/install-desktop.sh` — Installs `~/.local/bin/archvault`, SVG icon, and validated `.desktop` entry.

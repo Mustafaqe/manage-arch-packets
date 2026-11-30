@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import configparser
 import hashlib
 import json
 import os
@@ -30,6 +31,33 @@ LOCAL_BIN_DIR = Path.home() / ".local" / "bin"
 USR_LOCAL_BIN_DIR = Path("/usr/local/bin")
 LOCAL_OPT_DIR = Path.home() / ".local" / "opt"
 LOCAL_APPS_DIR = Path.home() / ".local" / "share" / "applications"
+LOCAL_ICONS_DIR = Path.home() / ".local" / "share" / "icons" / "archvault"
+
+ICON_EXTENSIONS = (".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".xpm", ".svgz")
+_ICON_MIME_MAP = {
+    ".svg": "image/svg+xml",
+    ".svgz": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".xpm": "image/x-xpixmap",
+}
+MAX_ICON_BYTES = 16 * 1024 * 1024
+_DEFAULT_DESKTOP_ICON = "application-x-executable"
+_THEME_ICON_SUGGESTIONS = (
+    "utilities-terminal",
+    "system-run",
+    "code",
+    "accessories-text-editor",
+    "applications-development",
+    "applications-internet",
+    "applications-graphics",
+    "applications-multimedia",
+    "applications-games",
+    "archvault",
+)
 
 _CRITICAL_PACKAGES = {
     "base",
@@ -596,11 +624,14 @@ def stage_curl_download_job(job: Job, url: str) -> dict[str, Any]:
     is_archive = _is_archive_name(fname)
     candidates: list[dict[str, Any]] = []
 
+    icon_candidates: list[dict[str, Any]] = []
+
     if is_archive:
         extract_dir.mkdir(parents=True, exist_ok=True)
         job.push_log(f"Extracting archive {fname}...", progress=92)
         _safe_extract(dest_file, extract_dir)
         candidates = discover_executables_in_path(extract_dir)
+        icon_candidates = discover_icons_in_path(extract_dir, preferred_name=sanitize_cmd_name(fname))
     else:
         os.chmod(dest_file, 0o755)
         kind = detect_file_kind(dest_file)
@@ -626,6 +657,7 @@ def stage_curl_download_job(job: Job, url: str) -> dict[str, Any]:
         "sha256": sha256,
         "suggested_name": sanitize_cmd_name(fname),
         "candidates": candidates,
+        "icon_candidates": icon_candidates,
     }
 
 
@@ -730,6 +762,11 @@ def _install_bin_link_or_copy(src: Path, dst_bin: Path, method: str) -> None:
     if not needs_root:
         dst_dir.mkdir(parents=True, exist_ok=True)
         if dst_bin.exists() or dst_bin.is_symlink():
+            if src == dst_bin or (not dst_bin.is_symlink() and src.resolve() == dst_bin.resolve()):
+                if method == "symlink":
+                    raise ValueError("Source and destination bin path are identical; cannot symlink a file to itself.")
+                os.chmod(dst_bin, 0o755)
+                return
             dst_bin.unlink()
         if method == "symlink":
             os.symlink(src, dst_bin)
@@ -755,30 +792,465 @@ def _install_bin_link_or_copy(src: Path, dst_bin: Path, method: str) -> None:
         raise RuntimeError(f"Privileged bin install failed: {out}")
 
 
+def _clean_desktop_value(value: str) -> str:
+    """Strip line breaks and control characters from Freedesktop entry fields."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", value or "").strip()
+
+
+def _slugify_name(raw: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "-", raw.strip().lower()).strip("-") or "app"
+
+
+def is_managed_icon_path(path: Path | str) -> bool:
+    """Return True if path resolves inside ArchVault's managed user icons folder."""
+    raw = str(path or "").strip()
+    if not raw:
+        return False
+    try:
+        return _is_path_within(Path(raw).expanduser().resolve(), LOCAL_ICONS_DIR.resolve())
+    except OSError:
+        return False
+
+
+def _is_icon_file_ref(spec: str) -> bool:
+    """Return True when icon specifier is a file path rather than a theme icon name."""
+    if not spec:
+        return False
+    if "/" in spec or "\\" in spec or spec.startswith(("~", ".")):
+        return True
+    return Path(spec).suffix.lower() in ICON_EXTENSIONS
+
+
+def _validate_icon_theme_name(name: str) -> str:
+    cleaned = _clean_desktop_value(name)
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$", cleaned):
+        raise ValueError(
+            "Invalid icon name. Provide an image file path or a valid theme icon name (e.g. utilities-terminal)."
+        )
+    return cleaned
+
+
+def _next_icon_dest(slug: str, ext: str, bin_path: str = "", db: Database | None = None) -> Path:
+    candidate = LOCAL_ICONS_DIR / f"{slug}{ext}"
+    if not candidate.exists():
+        return candidate
+    if db and bin_path:
+        owners = [
+            t for t in db.list_tracked_apps(include_removed=False)
+            if t.get("icon") == str(candidate) and t.get("bin_path") != bin_path
+        ]
+        if not owners:
+            return candidate
+        digest = hashlib.sha256(bin_path.encode("utf-8")).hexdigest()[:6]
+        return LOCAL_ICONS_DIR / f"{slug}-{digest}{ext}"
+    return candidate
+
+
+def install_icon_asset(
+    icon_spec: str,
+    app_slug: str,
+    bin_path: str = "",
+    db: Database | None = None,
+) -> str:
+    """Validate and install a custom icon file into ~/.local/share/icons/archvault, or validate a theme icon name."""
+    cleaned = _clean_desktop_value(icon_spec)
+    if not cleaned:
+        return ""
+    if not _is_icon_file_ref(cleaned):
+        return _validate_icon_theme_name(cleaned)
+
+    src = Path(cleaned).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Icon file not found: {src}")
+    ext = src.suffix.lower()
+    if ext not in ICON_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported icon format '{ext}'. Supported formats: {', '.join(ICON_EXTENSIONS)}"
+        )
+    if src.stat().st_size > MAX_ICON_BYTES:
+        raise ValueError("Icon file exceeds the 16 MiB size limit.")
+
+    LOCAL_ICONS_DIR.mkdir(parents=True, exist_ok=True)
+    if is_managed_icon_path(src):
+        return str(src)
+
+    slug = _slugify_name(app_slug)
+    dest = _next_icon_dest(slug, ext, bin_path=bin_path, db=db)
+    if src != dest.resolve():
+        shutil.copy2(src, dest)
+    os.chmod(dest, 0o644)
+    return str(dest)
+
+
+def _cleanup_unused_managed_icon(db: Database, icon_path: str, exclude_tracked_id: int | None = None) -> None:
+    """Remove an ArchVault-managed icon file if no installed app or user .desktop references it."""
+    if not is_managed_icon_path(icon_path):
+        return
+    try:
+        resolved = Path(icon_path).expanduser().resolve()
+    except OSError:
+        return
+    if not resolved.exists():
+        return
+    for t in db.list_tracked_apps(include_removed=False):
+        if exclude_tracked_id is not None and t["id"] == exclude_tracked_id:
+            continue
+        other = (t.get("icon") or "").strip()
+        if other and _is_icon_file_ref(other):
+            try:
+                if Path(other).expanduser().resolve() == resolved:
+                    return
+            except OSError:
+                pass
+    if LOCAL_APPS_DIR.is_dir():
+        for dfile in LOCAL_APPS_DIR.glob("*.desktop"):
+            try:
+                cp = configparser.ConfigParser(interpolation=None)
+                cp.read(dfile, encoding="utf-8")
+                d_icon = cp.get("Desktop Entry", "Icon", fallback="").strip()
+                if d_icon and _is_icon_file_ref(d_icon) and Path(d_icon).expanduser().resolve() == resolved:
+                    return
+            except Exception:
+                continue
+    try:
+        resolved.unlink()
+    except OSError:
+        pass
+
+
+def _read_kde_icon_theme() -> str:
+    kdeglobals = Path.home() / ".config" / "kdeglobals"
+    if not kdeglobals.is_file():
+        return ""
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        cp.read(kdeglobals, encoding="utf-8")
+        return cp.get("Icons", "Theme", fallback="").strip()
+    except Exception:
+        return ""
+
+
+def resolve_icon_asset(spec: str) -> tuple[Path, str, bool] | None:
+    """Resolve an icon file path or Freedesktop theme icon name to (path, mimetype, is_gzipped)."""
+    cleaned = _clean_desktop_value(spec)
+    if not cleaned:
+        return None
+
+    if _is_icon_file_ref(cleaned):
+        try:
+            p = Path(cleaned).expanduser().resolve()
+            if p.is_file() and p.suffix.lower() in _ICON_MIME_MAP and p.stat().st_size <= MAX_ICON_BYTES:
+                ext = p.suffix.lower()
+                return p, _ICON_MIME_MAP[ext], ext == ".svgz"
+        except OSError:
+            return None
+        return None
+
+    try:
+        name = _validate_icon_theme_name(cleaned)
+    except ValueError:
+        return None
+
+    bundled = Path(__file__).parent / "assets" / f"{name}.svg"
+    if bundled.is_file():
+        return bundled, "image/svg+xml", False
+
+    if LOCAL_ICONS_DIR.is_dir():
+        for ext in (".svg", ".png", ".webp", ".ico", ".jpg", ".jpeg", ".xpm", ".svgz"):
+            cand = LOCAL_ICONS_DIR / f"{name}{ext}"
+            if cand.is_file():
+                return cand, _ICON_MIME_MAP[ext], ext == ".svgz"
+
+    themes: list[str] = []
+    for t in (_read_kde_icon_theme(), "hicolor", "breeze", "breeze-dark", "Adwaita", "Papirus"):
+        if t and t not in themes:
+            themes.append(t)
+
+    icon_roots = [
+        Path.home() / ".local" / "share" / "icons",
+        Path.home() / ".icons",
+        Path("/usr/share/icons"),
+    ]
+    subdirs = (
+        "scalable/apps",
+        "scalable",
+        "256x256/apps",
+        "128x128/apps",
+        "64x64/apps",
+        "48x48/apps",
+        "32x32/apps",
+        "apps/scalable",
+        "apps/64",
+        "apps/48",
+        "apps/32",
+        "scalable/categories",
+        "scalable/actions",
+        "scalable/places",
+        "scalable/mimetypes",
+        "categories/48",
+        "actions/32",
+        "mimetypes/48",
+    )
+    exts = (".svg", ".png", ".webp", ".ico", ".xpm")
+    for root in icon_roots:
+        if not root.is_dir():
+            continue
+        for theme in themes:
+            tdir = root / theme
+            if not tdir.is_dir():
+                continue
+            for sub in subdirs:
+                sdir = tdir / sub
+                if not sdir.is_dir():
+                    continue
+                for ext in exts:
+                    cand = sdir / f"{name}{ext}"
+                    if cand.is_file():
+                        return cand, _ICON_MIME_MAP[ext], ext == ".svgz"
+
+    for flat_dir in (Path("/usr/share/pixmaps"), Path.home() / ".local" / "share" / "icons"):
+        if flat_dir.is_dir():
+            for ext in exts:
+                cand = flat_dir / f"{name}{ext}"
+                if cand.is_file():
+                    return cand, _ICON_MIME_MAP[ext], ext == ".svgz"
+    return None
+
+
+def get_theme_icon_suggestions() -> list[str]:
+    """Return available curated Freedesktop theme icon names for UI suggestions."""
+    available = [name for name in _THEME_ICON_SUGGESTIONS if resolve_icon_asset(name) is not None]
+    if not available:
+        return ["archvault", _DEFAULT_DESKTOP_ICON]
+    if "archvault" not in available and resolve_icon_asset("archvault") is not None:
+        available.append("archvault")
+    return available
+
+
+def discover_icons_in_path(root: Path, preferred_name: str = "") -> list[dict[str, Any]]:
+    """Safely discover candidate app icon image files inside a directory."""
+    if not root.is_dir():
+        return []
+    resolved_root = root.resolve()
+    pref = _slugify_name(preferred_name) if preferred_name else ""
+    candidates: list[dict[str, Any]] = []
+    scanned = 0
+    for cur_root, dirs, files in os.walk(resolved_root):
+        cur_p = Path(cur_root)
+        try:
+            rel_parts = cur_p.relative_to(resolved_root).parts
+        except ValueError:
+            dirs[:] = []
+            continue
+        if len(rel_parts) >= 6:
+            dirs[:] = []
+        dirs[:] = [d for d in sorted(dirs) if d not in {".git", "node_modules", "__pycache__", "__MACOSX"}]
+
+        for fname in sorted(files):
+            scanned += 1
+            if scanned > 4000:
+                break
+            fpath = cur_p / fname
+            if fpath.is_symlink():
+                continue
+            ext = fpath.suffix.lower()
+            if ext not in ICON_EXTENSIONS:
+                continue
+            try:
+                size = fpath.stat().st_size
+            except OSError:
+                continue
+            if size < 16 or size > MAX_ICON_BYTES:
+                continue
+            rel = str(fpath.relative_to(resolved_root))
+            low = rel.lower()
+            stem = fpath.stem.lower()
+            score = 0
+            if ext == ".svg":
+                score += 35
+            elif ext == ".png":
+                score += 25
+            elif ext in (".webp", ".ico"):
+                score += 12
+            if pref and (stem == pref or pref in stem):
+                score += 40
+            if any(tok in stem for tok in ("icon", "logo", "app")):
+                score += 20
+            if any(seg in f"/{low}" for seg in ("/icons/", "/pixmaps/", "/assets/", "/resources/")):
+                score += 15
+            if any(hint in low for hint in ("scalable", "512", "256", "128")):
+                score += 12
+            if any(bad in low for bad in ("favicon", "tray", "cursor", "spinner", "screenshot", "banner", "16x16", "test")):
+                score -= 25
+            candidates.append(
+                {
+                    "rel_path": rel,
+                    "abs_path": str(fpath),
+                    "name": fname,
+                    "ext": ext,
+                    "size_bytes": size,
+                    "_score": score,
+                }
+            )
+        if scanned > 4000:
+            break
+
+    candidates.sort(key=lambda c: (-c["_score"], len(c["rel_path"])))
+    for c in candidates:
+        c.pop("_score", None)
+    return candidates[:12]
+
+
+def _refresh_desktop_database() -> None:
+    if LOCAL_APPS_DIR.is_dir() and shutil.which("update-desktop-database"):
+        try:
+            subprocess.run(
+                ["update-desktop-database", str(LOCAL_APPS_DIR)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+
+def _update_desktop_entry_file(desktop_path: Path, updates: dict[str, str]) -> None:
+    """Update keys inside [Desktop Entry] while preserving formatting, comments, and other sections."""
+    lines = desktop_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    clean_updates = {k: _clean_desktop_value(v) for k, v in updates.items() if k}
+    if not clean_updates:
+        return
+
+    out: list[str] = []
+    in_entry = False
+    written_keys: set[str] = set()
+    entry_found = False
+
+    def _flush_missing() -> None:
+        for k, v in clean_updates.items():
+            if k not in written_keys:
+                if out and not out[-1].endswith("\n"):
+                    out[-1] += "\n"
+                out.append(f"{k}={v}\n")
+                written_keys.add(k)
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_entry:
+                _flush_missing()
+                in_entry = False
+            if stripped == "[Desktop Entry]":
+                in_entry = True
+                entry_found = True
+            out.append(line)
+            continue
+
+        if in_entry and "=" in line and not stripped.startswith("#"):
+            key_part = line.split("=", 1)[0].strip()
+            if key_part in clean_updates:
+                if key_part not in written_keys:
+                    out.append(f"{key_part}={clean_updates[key_part]}\n")
+                    written_keys.add(key_part)
+                continue
+
+        out.append(line)
+
+    if in_entry:
+        _flush_missing()
+    elif not entry_found:
+        if out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        out.append("[Desktop Entry]\n")
+        _flush_missing()
+
+    desktop_path.write_text("".join(out), encoding="utf-8")
+    _refresh_desktop_database()
+
+
+def _read_desktop_metadata(desktop_path: Path) -> dict[str, Any]:
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        cp.read(desktop_path, encoding="utf-8")
+        if "Desktop Entry" not in cp:
+            return {}
+        de = cp["Desktop Entry"]
+        return {
+            "desktop_file": str(desktop_path),
+            "name": de.get("Name", desktop_path.stem),
+            "exec": de.get("Exec", ""),
+            "icon": de.get("Icon", ""),
+            "terminal": de.get("Terminal", "").strip().lower() == "true",
+        }
+    except Exception:
+        return {}
+
+
+def _find_user_desktop_for_bin(bin_path: Path) -> Path | None:
+    """Locate a user .desktop file in LOCAL_APPS_DIR that launches bin_path."""
+    if not LOCAL_APPS_DIR.is_dir():
+        return None
+    bin_str = str(bin_path)
+    try:
+        resolved_str = str(bin_path.resolve())
+    except OSError:
+        resolved_str = bin_str
+    exact_matches: list[Path] = []
+    name_matches: list[Path] = []
+
+    for dfile in sorted(LOCAL_APPS_DIR.glob("*.desktop")):
+        meta = _read_desktop_metadata(dfile)
+        exec_raw = meta.get("exec", "")
+        if not exec_raw:
+            continue
+        try:
+            first = shlex.split(exec_raw)[0]
+        except ValueError:
+            continue
+        if first in (bin_str, resolved_str):
+            exact_matches.append(dfile)
+        elif Path(first).name == bin_path.name:
+            name_matches.append(dfile)
+
+    if exact_matches:
+        archvault_exact = [p for p in exact_matches if p.name.startswith("archvault-")]
+        return archvault_exact[0] if archvault_exact else exact_matches[0]
+    if name_matches:
+        archvault_named = [p for p in name_matches if p.name.startswith("archvault-")]
+        return archvault_named[0] if archvault_named else name_matches[0]
+    return None
+
+
 def create_desktop_shortcut(
     app_name: str,
     exec_path: str,
     terminal: bool = False,
     categories: str = "Utility;",
-    icon: str = "application-x-executable",
+    icon: str = _DEFAULT_DESKTOP_ICON,
     comment: str = "",
 ) -> Path:
     """Create a validated Freedesktop .desktop file in ~/.local/share/applications."""
     LOCAL_APPS_DIR.mkdir(parents=True, exist_ok=True)
-    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", app_name.strip().lower()).strip("-") or "app"
+    clean_name = _clean_desktop_value(app_name) or Path(exec_path).name or "App"
+    clean_comment = _clean_desktop_value(comment) or clean_name
+    clean_icon = _clean_desktop_value(icon) or _DEFAULT_DESKTOP_ICON
+    clean_cats = _clean_desktop_value(categories) or "Utility;"
+    slug = _slugify_name(clean_name)
     desktop_path = LOCAL_APPS_DIR / f"archvault-{slug}.desktop"
     content = (
         "[Desktop Entry]\n"
         "Type=Application\n"
-        f"Name={app_name}\n"
-        f"Comment={comment or app_name}\n"
+        f"Name={clean_name}\n"
+        f"Comment={clean_comment}\n"
         f"Exec={shlex.quote(exec_path)}\n"
-        f"Icon={icon}\n"
+        f"Icon={clean_icon}\n"
         f"Terminal={'true' if terminal else 'false'}\n"
-        f"Categories={categories}\n"
+        f"Categories={clean_cats}\n"
     )
     desktop_path.write_text(content, encoding="utf-8")
     os.chmod(desktop_path, 0o755)
+    _refresh_desktop_database()
     return desktop_path
 
 
@@ -797,6 +1269,7 @@ def install_to_bin(
     terminal_app: bool = False,
     opt_folder_name: str = "",
     extracted_root: str = "",
+    icon: str = "",
 ) -> dict[str, Any]:
     """Install a local file, staged curl download, or archive bundle into bin folder."""
     cmd_clean = validate_cmd_name(cmd_name)
@@ -808,6 +1281,22 @@ def install_to_bin(
     target_dir = Path(bin_dir or settings["default_bin_dir"]).expanduser().resolve()
     dst_bin = target_dir / cmd_clean
     display_name = app_name.strip() or cmd_clean
+
+    # Validate icon specification early before modifying bin directories
+    clean_icon_input = _clean_desktop_value(icon)
+    if clean_icon_input:
+        if _is_icon_file_ref(clean_icon_input):
+            icon_src_check = Path(clean_icon_input).expanduser().resolve()
+            if not icon_src_check.is_file():
+                raise FileNotFoundError(f"Icon file not found: {icon_src_check}")
+            if icon_src_check.suffix.lower() not in ICON_EXTENSIONS:
+                raise ValueError(
+                    f"Unsupported icon format '{icon_src_check.suffix}'. Supported formats: {', '.join(ICON_EXTENSIONS)}"
+                )
+            if icon_src_check.stat().st_size > MAX_ICON_BYTES:
+                raise ValueError("Icon file exceeds the 16 MiB size limit.")
+        else:
+            _validate_icon_theme_name(clean_icon_input)
 
     # If user picked a single archive file directly in Put-in-Bin, unpack to staging first!
     if src.is_file() and _is_archive_name(src.name) and not extracted_root:
@@ -875,12 +1364,19 @@ def install_to_bin(
             actual_target = str(src) if method == "symlink" else str(dst_bin)
             size_bytes = dir_size_bytes(dst_bin)
 
+    installed_icon = (
+        install_icon_asset(clean_icon_input, display_name, bin_path=str(dst_bin), db=db)
+        if clean_icon_input
+        else ""
+    )
+
     desktop_path = ""
     if create_desktop:
         dp = create_desktop_shortcut(
             app_name=display_name,
             exec_path=str(dst_bin),
             terminal=terminal_app,
+            icon=installed_icon or _DEFAULT_DESKTOP_ICON,
             comment=source_url or f"Installed via ArchVault ({method})",
         )
         desktop_path = str(dp)
@@ -901,6 +1397,7 @@ def install_to_bin(
             "target_path": actual_target,
             "opt_dir": opt_dir_path,
             "desktop_file": desktop_path,
+            "icon": installed_icon,
             "size_bytes": size_bytes,
         }
     )
@@ -916,6 +1413,7 @@ def install_to_bin(
             "method": method,
             "source_url": source_url,
             "desktop_file": desktop_path,
+            "icon": installed_icon,
         },
     )
 
@@ -925,6 +1423,7 @@ def install_to_bin(
         "bin_path": str(dst_bin),
         "opt_dir": opt_dir_path,
         "desktop_file": desktop_path,
+        "icon": installed_icon,
         "size_bytes": size_bytes,
     }
 
@@ -937,6 +1436,491 @@ def _has_shebang(path: Path) -> bool:
         return False
 
 
+def inspect_bin_icon_context(db: Database, bin_path: str) -> dict[str, Any]:
+    """Collect current icon, linked .desktop metadata, and discovered icon candidates for a bin entry."""
+    p = Path(bin_path)
+    if not p.exists() and not p.is_symlink():
+        raise FileNotFoundError(f"Bin entry not found: {bin_path}")
+
+    tracked = db.get_tracked_by_bin_path(str(p))
+    desktop_path: Path | None = None
+    if tracked and tracked.get("desktop_file"):
+        cand = Path(tracked["desktop_file"])
+        if cand.is_file():
+            desktop_path = cand
+    if desktop_path is None:
+        desktop_path = _find_user_desktop_for_bin(p)
+
+    desktop_meta = _read_desktop_metadata(desktop_path) if desktop_path else {}
+    tracked_icon = (tracked.get("icon") or "").strip() if tracked else ""
+    desktop_icon = (desktop_meta.get("icon") or "").strip()
+    current_icon = tracked_icon or desktop_icon
+    has_custom_icon = bool(current_icon and current_icon != _DEFAULT_DESKTOP_ICON)
+
+    scan_dirs: list[Path] = []
+    if tracked and tracked.get("opt_dir"):
+        opt_p = Path(tracked["opt_dir"])
+        if opt_p.is_dir():
+            scan_dirs.append(opt_p)
+    if p.is_symlink():
+        try:
+            resolved_parent = p.resolve().parent
+            excluded = {
+                LOCAL_BIN_DIR.resolve(),
+                USR_LOCAL_BIN_DIR.resolve(),
+                Path("/usr/bin"),
+                Path("/bin"),
+                Path.home().resolve(),
+            }
+            if resolved_parent not in excluded:
+                app_root = resolved_parent.parent if resolved_parent.name == "bin" and resolved_parent.parent not in excluded else resolved_parent
+                if app_root.is_dir() and app_root not in scan_dirs:
+                    scan_dirs.append(app_root)
+        except OSError:
+            pass
+
+    icon_candidates: list[dict[str, Any]] = []
+    seen_cands: set[str] = set()
+    for d in scan_dirs:
+        for cand in discover_icons_in_path(d, preferred_name=p.name):
+            if cand["abs_path"] not in seen_cands:
+                seen_cands.add(cand["abs_path"])
+                icon_candidates.append(cand)
+
+    return {
+        "bin_path": str(p),
+        "bin_name": p.name,
+        "app_name": desktop_meta.get("name") or (tracked.get("name") if tracked else p.name),
+        "current_icon": current_icon,
+        "has_custom_icon": has_custom_icon,
+        "desktop_file": str(desktop_path) if desktop_path else "",
+        "terminal_app": bool(desktop_meta.get("terminal", False)),
+        "icon_candidates": icon_candidates[:12],
+        "theme_suggestions": get_theme_icon_suggestions(),
+    }
+
+
+def set_bin_icon(
+    db: Database,
+    bin_path: str,
+    icon: str = "",
+    app_name: str = "",
+    create_desktop: bool = True,
+    terminal_app: bool | None = None,
+    desktop_file: str = "",
+) -> dict[str, Any]:
+    """Set, update, or clear the icon (and optional .desktop shortcut) for an installed bin command."""
+    p = Path(bin_path)
+    if not p.exists() and not p.is_symlink():
+        raise FileNotFoundError(f"Bin entry not found: {bin_path}")
+
+    tracked = db.get_tracked_by_bin_path(str(p))
+    old_icon = (tracked.get("icon") or "").strip() if tracked else ""
+
+    target_desktop: Path | None = None
+    if desktop_file.strip():
+        cand = Path(desktop_file.strip()).expanduser()
+        if cand.is_file() and _is_path_within(cand.resolve(), LOCAL_APPS_DIR.resolve()):
+            target_desktop = cand
+    if target_desktop is None and tracked and tracked.get("desktop_file"):
+        cand = Path(tracked["desktop_file"])
+        if cand.is_file() and _is_path_within(cand.resolve(), LOCAL_APPS_DIR.resolve()):
+            target_desktop = cand
+    if target_desktop is None:
+        target_desktop = _find_user_desktop_for_bin(p)
+
+    existing_meta = _read_desktop_metadata(target_desktop) if target_desktop else {}
+    display_name = _clean_desktop_value(app_name) or existing_meta.get("name") or (tracked["name"] if tracked else p.name)
+
+    cleaned_icon = _clean_desktop_value(icon)
+    if cleaned_icon:
+        final_icon = install_icon_asset(cleaned_icon, display_name or p.name, bin_path=str(p), db=db)
+    else:
+        final_icon = ""
+
+    final_desktop_path = str(target_desktop) if target_desktop else ""
+    if target_desktop is not None:
+        if create_desktop or cleaned_icon == "":
+            updates: dict[str, str] = {"Icon": final_icon or _DEFAULT_DESKTOP_ICON}
+            if app_name.strip():
+                updates["Name"] = display_name
+            if terminal_app is not None:
+                updates["Terminal"] = "true" if terminal_app else "false"
+            _update_desktop_entry_file(target_desktop, updates)
+    elif create_desktop and final_icon:
+        dp = create_desktop_shortcut(
+            app_name=display_name,
+            exec_path=str(p),
+            terminal=bool(terminal_app),
+            icon=final_icon,
+            comment=(tracked.get("source_url") if tracked else "") or f"Managed via ArchVault",
+        )
+        final_desktop_path = str(dp)
+
+    if tracked:
+        db_updates: dict[str, Any] = {"icon": final_icon}
+        if final_desktop_path:
+            db_updates["desktop_file"] = final_desktop_path
+        if app_name.strip():
+            db_updates["name"] = display_name
+        db.update_tracked_app(tracked["id"], db_updates)
+        tracked_id = tracked["id"]
+    else:
+        try:
+            resolved_target = str(p.resolve())
+        except OSError:
+            resolved_target = str(p)
+        tracked_id = db.add_tracked_app(
+            {
+                "name": display_name,
+                "bin_name": p.name,
+                "source_type": "local",
+                "install_method": "existing",
+                "bin_path": str(p),
+                "target_path": resolved_target,
+                "desktop_file": final_desktop_path,
+                "icon": final_icon,
+                "size_bytes": dir_size_bytes(p),
+            }
+        )
+
+    if old_icon and old_icon != final_icon:
+        _cleanup_unused_managed_icon(db, old_icon, exclude_tracked_id=tracked_id)
+
+    db.log_event(
+        action="bin_icon_updated",
+        source="bin",
+        name=p.name,
+        details={
+            "bin_path": str(p),
+            "icon": final_icon,
+            "desktop_file": final_desktop_path,
+        },
+    )
+
+    msg = f"Updated icon for {p.name}" if final_icon else f"Cleared custom icon for {p.name}"
+    if final_desktop_path and final_icon:
+        msg += f" ({Path(final_desktop_path).name})"
+    return {
+        "ok": True,
+        "icon": final_icon,
+        "desktop_file": final_desktop_path,
+        "message": msg,
+    }
+
+
+# ── General-purpose app icon (all sources) ──────────────────────────
+
+
+def _locate_system_desktop_files(desktop_file_paths: list[str]) -> list[Path]:
+    """Return existing system .desktop file Paths from a list of path strings."""
+    result: list[Path] = []
+    for df in desktop_file_paths:
+        p = Path(df)
+        if p.is_file():
+            result.append(p)
+    return result
+
+
+def _create_user_desktop_override(system_desktop: Path, icon: str) -> Path:
+    """Copy a system .desktop to the user dir with an icon override.
+
+    Per the freedesktop spec, a .desktop file in ``~/.local/share/applications``
+    with the same filename as one in ``/usr/share/applications`` overrides it.
+    """
+    LOCAL_APPS_DIR.mkdir(parents=True, exist_ok=True)
+    user_copy = LOCAL_APPS_DIR / system_desktop.name
+    if user_copy.exists():
+        # Already have a user override – just update the icon key
+        _update_desktop_entry_file(user_copy, {"Icon": icon})
+    else:
+        shutil.copy2(system_desktop, user_copy)
+        os.chmod(user_copy, 0o644)
+        _update_desktop_entry_file(user_copy, {"Icon": icon})
+    _refresh_desktop_database()
+    return user_copy
+
+
+def inspect_app_icon_context(db: Database, app_id: str, item: dict[str, Any]) -> dict[str, Any]:
+    """Collect current icon state, desktop files, and icon candidates for any inventory item."""
+    details = item.get("details") or {}
+    source = item.get("source", "")
+    name = item.get("name", "")
+
+    # Check DB for a stored custom icon override
+    db_override = db.get_app_icon(app_id)
+    stored_icon = (db_override.get("icon", "") if db_override else "").strip()
+    stored_desktop = (db_override.get("desktop_file", "") if db_override else "").strip()
+
+    # Gather desktop files from the item details
+    desktop_files = details.get("desktop_files") or []
+    if details.get("desktop_file"):
+        desktop_files = [details["desktop_file"]] + [d for d in desktop_files if d != details["desktop_file"]]
+    desktop_files = list(dict.fromkeys(desktop_files))  # dedupe, preserve order
+
+    # Read icon from first available desktop file
+    desktop_icon = ""
+    primary_desktop = ""
+    for df_str in desktop_files:
+        p = Path(df_str)
+        if p.is_file():
+            meta = _read_desktop_metadata(p)
+            df_icon = (meta.get("icon") or "").strip()
+            if not primary_desktop:
+                primary_desktop = df_str
+            if df_icon and df_icon != _DEFAULT_DESKTOP_ICON and not desktop_icon:
+                desktop_icon = df_icon
+
+    # Effective icon: DB override > desktop icon > details.icon
+    detail_icon = (details.get("icon") or "").strip()
+    effective_icon = stored_icon or desktop_icon or detail_icon
+    has_custom_icon = bool(effective_icon and effective_icon != _DEFAULT_DESKTOP_ICON)
+
+    # For pacman/aur items with system .desktop files, check if user override exists
+    user_override_desktop = ""
+    system_desktop_for_override = ""
+    if source in ("pacman", "aur") and desktop_files:
+        for df_str in desktop_files:
+            df_path = Path(df_str)
+            if df_path.is_file() and str(df_path).startswith("/usr/share/applications/"):
+                user_cand = LOCAL_APPS_DIR / df_path.name
+                if user_cand.is_file():
+                    user_override_desktop = str(user_cand)
+                else:
+                    system_desktop_for_override = df_str
+                break
+
+    # Discover icon candidates from bin/opt directories
+    icon_candidates: list[dict[str, Any]] = []
+    seen_cands: set[str] = set()
+
+    if details.get("opt_dir") or details.get("path"):
+        opt_path = Path(details.get("opt_dir") or details.get("path", ""))
+        if opt_path.is_dir():
+            for cand in discover_icons_in_path(opt_path, preferred_name=name):
+                if cand["abs_path"] not in seen_cands:
+                    seen_cands.add(cand["abs_path"])
+                    icon_candidates.append(cand)
+
+    if details.get("bin_path"):
+        bp = Path(details["bin_path"])
+        if bp.is_symlink():
+            try:
+                resolved_parent = bp.resolve().parent
+                excluded = {LOCAL_BIN_DIR.resolve(), USR_LOCAL_BIN_DIR.resolve(), Path("/usr/bin"), Path("/bin"), Path.home().resolve()}
+                if resolved_parent not in excluded:
+                    app_root = resolved_parent.parent if resolved_parent.name == "bin" else resolved_parent
+                    if app_root.is_dir():
+                        for cand in discover_icons_in_path(app_root, preferred_name=name):
+                            if cand["abs_path"] not in seen_cands:
+                                seen_cands.add(cand["abs_path"])
+                                icon_candidates.append(cand)
+            except OSError:
+                pass
+
+    # For bin source items, also attempt inspect via existing bin icon logic
+    can_create_desktop = bool(item.get("bins") or item.get("primary_exec_path") or details.get("bin_path"))
+
+    return {
+        "app_id": app_id,
+        "app_name": (db_override.get("app_name") if db_override else "") or name,
+        "source": source,
+        "current_icon": effective_icon,
+        "has_custom_icon": has_custom_icon,
+        "desktop_files": desktop_files,
+        "primary_desktop": stored_desktop or user_override_desktop or primary_desktop,
+        "system_desktop_for_override": system_desktop_for_override,
+        "can_create_desktop": can_create_desktop,
+        "icon_candidates": icon_candidates[:12],
+        "theme_suggestions": get_theme_icon_suggestions(),
+    }
+
+
+def set_app_icon(
+    db: Database,
+    app_id: str,
+    item: dict[str, Any],
+    icon: str = "",
+    app_name: str = "",
+    create_desktop: bool = True,
+    terminal_app: bool | None = None,
+) -> dict[str, Any]:
+    """Set, update, or clear the icon for any installed app.
+
+    For bin-source items, delegates to ``set_bin_icon``.
+    For pacman/AUR items with system .desktop files, creates a user-local override.
+    For other apps, stores the icon override in the ``app_icons`` table and
+    optionally creates a user .desktop shortcut.
+    """
+    details = item.get("details") or {}
+    source = item.get("source", "")
+    name = item.get("name", "")
+
+    # For bin-source items, delegate to the existing bin icon flow
+    if source == "bin" and details.get("bin_path"):
+        ctx = inspect_bin_icon_context(db, details["bin_path"])
+        return set_bin_icon(
+            db=db,
+            bin_path=details["bin_path"],
+            icon=icon,
+            app_name=app_name,
+            create_desktop=create_desktop,
+            terminal_app=terminal_app,
+            desktop_file=ctx.get("desktop_file", ""),
+        )
+
+    # Retrieve the previous DB override for cleanup
+    old_db = db.get_app_icon(app_id)
+    old_icon = (old_db.get("icon", "") if old_db else "").strip()
+
+    # Resolve icon asset (copy into managed dir or validate theme name)
+    cleaned_icon = _clean_desktop_value(icon)
+    display_name = _clean_desktop_value(app_name) or name
+    if cleaned_icon:
+        final_icon = install_icon_asset(cleaned_icon, display_name or name, db=db)
+    else:
+        final_icon = ""
+
+    # Handle .desktop file updates
+    final_desktop_path = ""
+    desktop_files = details.get("desktop_files") or []
+    detail_desktop = details.get("desktop_file", "")
+    if detail_desktop:
+        desktop_files = [detail_desktop] + [d for d in desktop_files if d != detail_desktop]
+
+    if final_icon and desktop_files:
+        for df_str in desktop_files:
+            df_path = Path(df_str)
+            if not df_path.is_file():
+                continue
+            # System .desktop (pacman/AUR owned) → create user override
+            if str(df_path).startswith("/usr/share/applications/"):
+                user_dp = _create_user_desktop_override(df_path, final_icon)
+                final_desktop_path = str(user_dp)
+                break
+            # User .desktop file → update directly if writable
+            if _is_path_within(df_path.resolve(), LOCAL_APPS_DIR.resolve()):
+                updates: dict[str, str] = {"Icon": final_icon}
+                if app_name.strip():
+                    updates["Name"] = display_name
+                if terminal_app is not None:
+                    updates["Terminal"] = "true" if terminal_app else "false"
+                _update_desktop_entry_file(df_path, updates)
+                final_desktop_path = str(df_path)
+                break
+
+    # If no .desktop was updated and user wants one created (for apps with executables)
+    if not final_desktop_path and create_desktop and final_icon:
+        exec_path = item.get("primary_exec_path") or ""
+        if not exec_path and item.get("bins"):
+            exec_path = item["bins"][0]
+        if exec_path:
+            dp = create_desktop_shortcut(
+                app_name=display_name,
+                exec_path=exec_path,
+                terminal=bool(terminal_app),
+                icon=final_icon,
+                comment=f"Managed via ArchVault",
+            )
+            final_desktop_path = str(dp)
+
+    # For clearing: if no icon and user override desktop exists, remove the override
+    if not final_icon and old_db and old_db.get("desktop_file"):
+        old_dp = Path(old_db["desktop_file"])
+        if old_dp.is_file() and _is_path_within(old_dp.resolve(), LOCAL_APPS_DIR.resolve()):
+            # Check if this is a user override of a system desktop
+            system_dp = Path("/usr/share/applications") / old_dp.name
+            if system_dp.is_file():
+                # Remove the user override so the system one takes effect again
+                old_dp.unlink(missing_ok=True)
+                _refresh_desktop_database()
+            else:
+                # It's a user-created desktop — reset icon to default
+                _update_desktop_entry_file(old_dp, {"Icon": _DEFAULT_DESKTOP_ICON})
+
+    # Store / clear in the app_icons table
+    if final_icon:
+        db.set_app_icon(
+            app_id=app_id,
+            icon=final_icon,
+            desktop_file=final_desktop_path,
+            app_name=display_name,
+            source=source,
+        )
+    else:
+        db.remove_app_icon(app_id)
+
+    # Cleanup old icon file if unused
+    if old_icon and old_icon != final_icon:
+        _cleanup_unused_managed_icon_general(db, old_icon)
+
+    db.log_event(
+        action="app_icon_updated",
+        source=source,
+        name=name,
+        details={
+            "app_id": app_id,
+            "icon": final_icon,
+            "desktop_file": final_desktop_path,
+        },
+    )
+
+    msg = f"Updated icon for {name}" if final_icon else f"Cleared custom icon for {name}"
+    if final_desktop_path and final_icon:
+        msg += f" ({Path(final_desktop_path).name})"
+    return {
+        "ok": True,
+        "icon": final_icon,
+        "desktop_file": final_desktop_path,
+        "message": msg,
+    }
+
+
+def _cleanup_unused_managed_icon_general(db: Database, icon_path: str) -> None:
+    """Remove a managed icon file if no tracked app, app_icons entry, or user .desktop references it."""
+    if not is_managed_icon_path(icon_path):
+        return
+    try:
+        resolved = Path(icon_path).expanduser().resolve()
+    except OSError:
+        return
+    if not resolved.exists():
+        return
+    # Check tracked_apps
+    for t in db.list_tracked_apps(include_removed=False):
+        other = (t.get("icon") or "").strip()
+        if other and _is_icon_file_ref(other):
+            try:
+                if Path(other).expanduser().resolve() == resolved:
+                    return
+            except OSError:
+                pass
+    # Check app_icons table
+    for entry in db.list_app_icons().values():
+        other = (entry.get("icon") or "").strip()
+        if other and _is_icon_file_ref(other):
+            try:
+                if Path(other).expanduser().resolve() == resolved:
+                    return
+            except OSError:
+                pass
+    # Check user .desktop files
+    if LOCAL_APPS_DIR.is_dir():
+        for dfile in LOCAL_APPS_DIR.glob("*.desktop"):
+            try:
+                cp = configparser.ConfigParser(interpolation=None)
+                cp.read(dfile, encoding="utf-8")
+                d_icon = cp.get("Desktop Entry", "Icon", fallback="").strip()
+                if d_icon and _is_icon_file_ref(d_icon) and Path(d_icon).expanduser().resolve() == resolved:
+                    return
+            except Exception:
+                continue
+    try:
+        resolved.unlink()
+    except OSError:
+        pass
+
+
 def manage_bin_action(
     db: Database,
     bin_path: str,
@@ -944,8 +1928,12 @@ def manage_bin_action(
     new_name: str = "",
     target_bin_dir: str = "",
     create_desktop: bool = False,
+    icon: str = "",
+    app_name: str = "",
+    terminal_app: bool | None = None,
+    desktop_file: str = "",
 ) -> dict[str, Any]:
-    """Perform quick operations on an existing bin entry (rename, move_bin, chmod, make_desktop)."""
+    """Perform quick operations on an existing bin entry (rename, move_to_bin, chmod, make_desktop, set_icon)."""
     p = Path(bin_path)
     if not p.exists() and not p.is_symlink():
         raise FileNotFoundError(f"Bin entry not found: {bin_path}")
@@ -962,10 +1950,46 @@ def manage_bin_action(
         return {"ok": True, "message": f"Marked {p.name} as executable (+x)."}
 
     if action == "make_desktop":
-        dp = create_desktop_shortcut(app_name=p.name, exec_path=str(p), terminal=False)
+        display_name = _clean_desktop_value(app_name) or (tracked.get("name") if tracked else "") or p.name
+        chosen_icon = _clean_desktop_value(icon) or (tracked.get("icon") or "").strip() if tracked else _clean_desktop_value(icon)
+        resolved_icon = install_icon_asset(chosen_icon, display_name, bin_path=str(p), db=db) if chosen_icon else ""
+        dp = create_desktop_shortcut(
+            app_name=display_name,
+            exec_path=str(p),
+            terminal=bool(terminal_app),
+            icon=resolved_icon or _DEFAULT_DESKTOP_ICON,
+        )
         if tracked:
-            db.update_tracked_app(tracked["id"], {"desktop_file": str(dp)})
-        return {"ok": True, "desktop_file": str(dp), "message": f"Created launcher {dp.name}"}
+            updates: dict[str, Any] = {"desktop_file": str(dp)}
+            if resolved_icon:
+                updates["icon"] = resolved_icon
+            db.update_tracked_app(tracked["id"], updates)
+        elif resolved_icon:
+            db.add_tracked_app(
+                {
+                    "name": display_name,
+                    "bin_name": p.name,
+                    "source_type": "local",
+                    "install_method": "existing",
+                    "bin_path": str(p),
+                    "target_path": str(p.resolve()) if p.exists() else str(p),
+                    "desktop_file": str(dp),
+                    "icon": resolved_icon,
+                    "size_bytes": dir_size_bytes(p),
+                }
+            )
+        return {"ok": True, "desktop_file": str(dp), "icon": resolved_icon, "message": f"Created launcher {dp.name}"}
+
+    if action == "set_icon":
+        return set_bin_icon(
+            db=db,
+            bin_path=str(p),
+            icon=icon,
+            app_name=app_name,
+            create_desktop=create_desktop,
+            terminal_app=terminal_app,
+            desktop_file=desktop_file,
+        )
 
     if action == "rename":
         clean = validate_cmd_name(new_name)
@@ -980,6 +2004,9 @@ def manage_bin_action(
             p.rename(dst)
         if tracked:
             db.update_tracked_app(tracked["id"], {"bin_name": clean, "bin_path": str(dst)})
+            df_raw = tracked.get("desktop_file") or ""
+            if df_raw and Path(df_raw).is_file() and _is_path_within(Path(df_raw).resolve(), LOCAL_APPS_DIR.resolve()):
+                _update_desktop_entry_file(Path(df_raw), {"Exec": shlex.quote(str(dst))})
         return {"ok": True, "new_path": str(dst), "message": f"Renamed to {clean}"}
 
     if action == "move_to_bin":
@@ -1237,6 +2264,8 @@ def preview_uninstall(db: Database, source: str, item_id: str, extra: dict[str, 
                 paths.append(str(link))
         else:
             tracked = db.get_tracked_by_desktop_file(str(target))
+        if source in ("bin", "opt") and tracked and _should_remove_managed_icon(db, tracked.get("icon", ""), tracked["id"]):
+            paths.append(tracked["icon"])
         paths = _dedupe_paths(paths)
         return {
             "source": source,
@@ -1248,6 +2277,29 @@ def preview_uninstall(db: Database, source: str, item_id: str, extra: dict[str, 
         }
 
     raise ValueError(f"Unsupported uninstall source: {source}")
+
+
+def _should_remove_managed_icon(db: Database, icon_str: str, exclude_id: int) -> bool:
+    if not icon_str or not is_managed_icon_path(icon_str):
+        return False
+    icon_p = Path(icon_str)
+    if not icon_p.exists() and not icon_p.is_symlink():
+        return False
+    try:
+        resolved = icon_p.resolve()
+    except OSError:
+        return False
+    for t in db.list_tracked_apps(include_removed=False):
+        if t["id"] == exclude_id:
+            continue
+        other = (t.get("icon") or "").strip()
+        if other and _is_icon_file_ref(other):
+            try:
+                if Path(other).expanduser().resolve() == resolved:
+                    return False
+            except OSError:
+                pass
+    return True
 
 
 def execute_uninstall_job(
@@ -1380,6 +2432,10 @@ def execute_uninstall_job(
                     dp = Path(tracked["desktop_file"])
                     if dp.exists() or dp.is_symlink():
                         _remove_path(dp, trash=trash, log_fn=job.push_log)
+                if options.get("remove_icon", True) and _should_remove_managed_icon(db, tracked.get("icon", ""), tracked["id"]):
+                    icon_p = Path(tracked["icon"])
+                    if icon_p.exists() or icon_p.is_symlink():
+                        _remove_path(icon_p, trash=trash, log_fn=job.push_log)
                 db.mark_tracked_uninstalled(tracked["id"])
         elif source == "opt":
             tracked = db.get_tracked_by_opt_dir(str(target))
@@ -1395,6 +2451,10 @@ def execute_uninstall_job(
                     dp = Path(tracked["desktop_file"])
                     if dp.exists() or dp.is_symlink():
                         _remove_path(dp, trash=trash, log_fn=job.push_log)
+                if options.get("remove_icon", True) and _should_remove_managed_icon(db, tracked.get("icon", ""), tracked["id"]):
+                    icon_p = Path(tracked["icon"])
+                    if icon_p.exists() or icon_p.is_symlink():
+                        _remove_path(icon_p, trash=trash, log_fn=job.push_log)
                 db.mark_tracked_uninstalled(tracked["id"])
         else:
             tracked = db.get_tracked_by_desktop_file(str(target))

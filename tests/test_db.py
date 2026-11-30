@@ -57,6 +57,56 @@ def test_tracked_app_lookup_by_opt_and_desktop(tmp_path: Path) -> None:
     assert db.get_tracked_by_desktop_file(desk_p) is None
 
 
+def test_tracked_app_icon_column_and_migration(tmp_path: Path) -> None:
+    import sqlite3
+
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.executescript(
+        """
+        CREATE TABLE tracked_apps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            bin_name TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            install_method TEXT NOT NULL,
+            source_url TEXT DEFAULT '',
+            sha256 TEXT DEFAULT '',
+            version TEXT DEFAULT '',
+            bin_path TEXT NOT NULL,
+            target_path TEXT DEFAULT '',
+            opt_dir TEXT DEFAULT '',
+            desktop_file TEXT DEFAULT '',
+            size_bytes INTEGER DEFAULT 0,
+            metadata_json TEXT DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'installed',
+            installed_at TEXT NOT NULL,
+            uninstalled_at TEXT DEFAULT ''
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(legacy_db)
+    app_id = db.add_tracked_app(
+        {
+            "name": "tool",
+            "bin_name": "tool",
+            "source_type": "local",
+            "install_method": "copy",
+            "bin_path": str(tmp_path / "bin" / "tool"),
+            "icon": "utilities-terminal",
+        }
+    )
+    loaded = db.get_tracked_by_id(app_id)
+    assert loaded is not None
+    assert loaded["icon"] == "utilities-terminal"
+
+    db.update_tracked_app(app_id, {"icon": "/tmp/custom.svg"})
+    assert db.get_tracked_by_id(app_id)["icon"] == "/tmp/custom.svg"
+
+
 def test_snapshot_diff_records_events(tmp_path: Path) -> None:
     db = Database(tmp_path / "snap.db")
     # Initial snapshot establishes baseline without noisy events

@@ -168,3 +168,111 @@ def test_api_ui_scale_endpoints_and_callbacks(tmp_path: Path) -> None:
     after_res = client.get("/api/system/scale").get_json()
     assert after_res["mode"] == "manual"
     assert after_res["effective_scale"] == 1.3
+
+
+def test_api_bin_icon_lifecycle_and_serving(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import archvault.installers as inst
+    import archvault.scanners as scn
+
+    fake_home = tmp_path / "home"
+    bin_dir = fake_home / ".local" / "bin"
+    opt_dir = fake_home / ".local" / "opt"
+    apps_dir = fake_home / ".local" / "share" / "applications"
+    icons_dir = fake_home / ".local" / "share" / "icons" / "archvault"
+    bin_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(inst, "LOCAL_BIN_DIR", bin_dir)
+    monkeypatch.setattr(inst, "LOCAL_OPT_DIR", opt_dir)
+    monkeypatch.setattr(inst, "LOCAL_APPS_DIR", apps_dir)
+    monkeypatch.setattr(inst, "LOCAL_ICONS_DIR", icons_dir)
+    monkeypatch.setattr(inst, "STAGING_DIR", tmp_path / "staging")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(scn, "scan_pacman_and_aur", lambda: [])
+    monkeypatch.setattr(scn, "scan_flatpak", lambda: [])
+    monkeypatch.setattr(scn, "scan_npm", lambda: [])
+
+    db = Database(tmp_path / "icon_api.db")
+    db.update_settings({"default_bin_dir": str(bin_dir), "opt_base_dir": str(opt_dir)})
+    app = create_app(db=db)
+    client = app.test_client()
+
+    # Upload icon endpoint validates extension and stages file
+    bad_up = client.post("/api/bin/upload-icon", data={"file": (io.BytesIO(b"nope"), "bad.txt")})
+    assert bad_up.status_code == 400
+
+    svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>'
+    good_up = client.post("/api/bin/upload-icon", data={"file": (io.BytesIO(svg_bytes), "app.svg")})
+    assert good_up.status_code == 200
+    staged_icon = good_up.get_json()["path"]
+
+    # Install binary with icon
+    src = tmp_path / "myapp.sh"
+    src.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+    os.chmod(src, 0o755)
+    inst_res = client.post(
+        "/api/bin/install",
+        json={
+            "source_path": str(src),
+            "cmd_name": "myapp",
+            "bin_dir": str(bin_dir),
+            "method": "copy",
+            "create_desktop": True,
+            "icon": staged_icon,
+        },
+    )
+    assert inst_res.status_code == 200
+    inst_data = inst_res.get_json()
+    managed_icon = inst_data["icon"]
+    assert Path(managed_icon).is_file()
+    assert Path(managed_icon).parent == icons_dir
+
+    # Serve icon via /api/icon with safe headers
+    icon_resp = client.get(f"/api/icon?spec={managed_icon}")
+    assert icon_resp.status_code == 200
+    assert icon_resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert "default-src 'none'" in icon_resp.headers.get("Content-Security-Policy", "")
+
+    # Theme suggestions and non-image rejection
+    sugg = client.get("/api/icon/suggestions")
+    assert sugg.status_code == 200
+    assert "archvault" in sugg.get_json()["icons"]
+    assert client.get(f"/api/icon?spec={src}").status_code == 404
+
+    # Inventory reports custom icon
+    inv = client.get("/api/inventory").get_json()
+    bin_item = next(i for i in inv["items"] if i["id"] == f"bin:{inst_data['bin_path']}")
+    assert bin_item["details"]["has_custom_icon"] is True
+    assert bin_item["details"]["icon"] == managed_icon
+
+    # Inspect icon context and update to theme icon name
+    ctx = client.post("/api/bin/icon-inspect", json={"bin_path": inst_data["bin_path"]})
+    assert ctx.status_code == 200
+    assert ctx.get_json()["current_icon"] == managed_icon
+
+    upd = client.post(
+        "/api/bin/icon",
+        json={
+            "bin_path": inst_data["bin_path"],
+            "icon": "utilities-terminal",
+            "create_desktop": True,
+            "app_name": "My App",
+            "terminal_app": True,
+        },
+    )
+    assert upd.status_code == 200
+    assert upd.get_json()["icon"] == "utilities-terminal"
+    assert not Path(managed_icon).exists()
+    desktop_text = Path(inst_data["desktop_file"]).read_text(encoding="utf-8")
+    assert "Icon=utilities-terminal" in desktop_text
+    assert "Name=My App" in desktop_text
+    assert "Terminal=true" in desktop_text
+
+    # Clear icon
+    clr = client.post(
+        "/api/bin/icon",
+        json={"bin_path": inst_data["bin_path"], "icon": "", "create_desktop": True},
+    )
+    assert clr.status_code == 200
+    assert clr.get_json()["icon"] == ""
+    assert "Icon=application-x-executable" in Path(inst_data["desktop_file"]).read_text(encoding="utf-8")

@@ -1,17 +1,17 @@
 "use strict";
 
 const SOURCE_META = {
-  pacman: { label: "Pacman", color: "#1793d1", badge: "badge-pacman" },
-  aur: { label: "Yay / AUR", color: "#14b8a6", badge: "badge-aur" },
-  flatpak: { label: "Flatpak", color: "#818cf8", badge: "badge-flatpak" },
-  cargo: { label: "Cargo", color: "#f97316", badge: "badge-toolchain" },
-  uv: { label: "uv tool", color: "#eab308", badge: "badge-toolchain" },
-  pipx: { label: "pipx", color: "#ec4899", badge: "badge-toolchain" },
-  npm: { label: "npm global", color: "#ef4444", badge: "badge-toolchain" },
-  go: { label: "Go bin", color: "#06b6d4", badge: "badge-toolchain" },
-  bin: { label: "Bin Folders", color: "#22c55e", badge: "badge-bin" },
-  opt: { label: "Opt Dirs", color: "#84cc16", badge: "badge-bin" },
-  desktop: { label: "Desktop Apps", color: "#a855f7", badge: "badge-bin" },
+  pacman: { label: "Pacman", color: "#4f739e", badge: "badge-pacman" },
+  aur: { label: "Yay / AUR", color: "#52918a", badge: "badge-aur" },
+  flatpak: { label: "Flatpak", color: "#727ba8", badge: "badge-flatpak" },
+  cargo: { label: "Cargo", color: "#b57553", badge: "badge-toolchain" },
+  uv: { label: "uv tool", color: "#b0934f", badge: "badge-toolchain" },
+  pipx: { label: "pipx", color: "#9e6d84", badge: "badge-toolchain" },
+  npm: { label: "npm global", color: "#ae6161", badge: "badge-toolchain" },
+  go: { label: "Go bin", color: "#578b9c", badge: "badge-toolchain" },
+  bin: { label: "Bin Folders", color: "#5b8f6b", badge: "badge-bin" },
+  opt: { label: "Opt Dirs", color: "#829456", badge: "badge-bin" },
+  desktop: { label: "Desktop Apps", color: "#856fa1", badge: "badge-bin" },
 };
 
 const state = {
@@ -43,6 +43,10 @@ const state = {
   historyAction: "all",
   activeDetailItem: null,
   renameTargetBin: null,
+  iconTargetBin: null,
+  iconModalDesktopFile: "",
+  iconSuggestions: [],
+  iconRev: 1,
 };
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -103,6 +107,133 @@ async function apiJson(url, opts = {}) {
     throw new Error(data.error || `Request failed (${res.status})`);
   }
   return data;
+}
+
+const ICON_FILE_EXT_RE = /\.(svgz?|png|jpe?g|webp|ico|xpm)$/i;
+
+function isIconFilePath(path) {
+  return ICON_FILE_EXT_RE.test(String(path || "").trim());
+}
+
+function iconApiUrl(spec) {
+  return `/api/icon?spec=${encodeURIComponent(spec)}&rev=${state.iconRev}`;
+}
+
+function renderIconIntoBox(boxEl, spec, fallbackText = "⌘") {
+  if (!boxEl) return;
+  const clean = String(spec || "").trim();
+  if (!clean) {
+    boxEl.replaceChildren(document.createTextNode(fallbackText));
+    return;
+  }
+  const img = el("img", { src: iconApiUrl(clean), alt: "" });
+  img.addEventListener("error", () => {
+    boxEl.replaceChildren(document.createTextNode(fallbackText));
+  });
+  boxEl.replaceChildren(img);
+}
+
+function makeRowIconEl(spec, labelName) {
+  const clean = String(spec || "").trim();
+  const fallbackChar = (String(labelName || "?").trim()[0] || "⌘").toUpperCase();
+  const fallback = el("span", { class: "bin-row-icon-fallback", "aria-hidden": "true", text: fallbackChar });
+  if (!clean || clean === "application-x-executable") {
+    return fallback;
+  }
+  const img = el("img", {
+    class: "bin-row-icon",
+    src: iconApiUrl(clean),
+    alt: "",
+    width: 26,
+    height: 26,
+    loading: "lazy",
+  });
+  img.addEventListener("error", () => img.replaceWith(fallback));
+  return img;
+}
+
+async function uploadIconFile(file) {
+  const fd = new FormData();
+  fd.append("file", file);
+  const res = await apiJson("/api/bin/upload-icon", { method: "POST", body: fd });
+  return res.path;
+}
+
+async function pickOrUploadIcon(fileInputEl) {
+  const res = await apiJson("/api/system/pick-path", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "icon" }),
+  });
+  if (res.path) return res.path;
+  if (res.available === false && fileInputEl) {
+    fileInputEl.value = "";
+    fileInputEl.click();
+  }
+  return "";
+}
+
+function wireIconDropTarget(targetEl, onIconPath) {
+  if (!targetEl) return;
+  targetEl.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    targetEl.classList.add("is-dragover");
+  });
+  targetEl.addEventListener("dragleave", () => targetEl.classList.remove("is-dragover"));
+  targetEl.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    targetEl.classList.remove("is-dragover");
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    try {
+      const stagedPath = await uploadIconFile(file);
+      onIconPath(stagedPath, file.name);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+}
+
+function renderIconCandidateChips(container, entries, currentVal, onSelect) {
+  if (!container) return;
+  if (!entries?.length) {
+    container.hidden = true;
+    container.replaceChildren();
+    return;
+  }
+  container.hidden = false;
+  const activeSpec = String(currentVal || "").trim();
+  container.replaceChildren(
+    ...entries.map((entry) => {
+      const spec = typeof entry === "string" ? entry : entry.abs_path;
+      const label = typeof entry === "string" ? entry : entry.name;
+      const img = el("img", { src: iconApiUrl(spec), alt: "", width: 18, height: 18 });
+      img.addEventListener("error", () => {
+        img.hidden = true;
+      });
+      return el("button", {
+        type: "button",
+        class: "icon-cand-chip",
+        title: typeof entry === "string" ? entry : entry.rel_path || entry.abs_path,
+        "aria-pressed": activeSpec === spec ? "true" : "false",
+        onClick: () => onSelect(spec),
+      }, [img, el("span", { text: label })]);
+    })
+  );
+}
+
+async function loadIconSuggestions() {
+  try {
+    const res = await apiJson("/api/icon/suggestions");
+    const icons = res.icons || [];
+    state.iconSuggestions = icons;
+    const dl = document.getElementById("icon-theme-suggestions");
+    if (dl) {
+      dl.replaceChildren(...icons.map((name) => el("option", { value: name })));
+    }
+  } catch {
+    // Non-fatal
+  }
 }
 
 // ---------- Persistent Toast Notifications (popover="manual" + live region fallback) ----------
@@ -672,10 +803,10 @@ function renderSourceDonut(bySource, total) {
   const size = 180;
   const cx = 90;
   const cy = 90;
-  const r = 66;
+  const r = 68;
   const circ = 2 * Math.PI * r;
   const svg = svgEl("svg", { class: "donut-svg", viewBox: `0 0 ${size} ${size}`, role: "img", "aria-label": "Packages by source donut chart" });
-  svg.append(svgEl("circle", { cx, cy, r, fill: "none", stroke: "var(--surface-2)", "stroke-width": 22 }));
+  svg.append(svgEl("circle", { cx, cy, r, fill: "none", stroke: "var(--surface-2)", "stroke-width": 16 }));
 
   let offset = 0;
   const legend = el("div", { class: "donut-legend" });
@@ -690,7 +821,7 @@ function renderSourceDonut(bySource, total) {
       r,
       fill: "none",
       stroke: meta.color,
-      "stroke-width": 22,
+      "stroke-width": 16,
       "stroke-dasharray": `${dash} ${circ - dash}`,
       "stroke-dashoffset": -offset,
       transform: `rotate(-90 ${cx} ${cy})`,
@@ -724,7 +855,7 @@ function renderSourceDonut(bySource, total) {
     );
   }
 
-  const centerText = svgEl("text", { x: cx, y: cy - 2, "text-anchor": "middle", fill: "currentColor", "font-size": "22", "font-weight": "780" }, String(total));
+  const centerText = svgEl("text", { x: cx, y: cy - 2, "text-anchor": "middle", fill: "currentColor", "font-size": "22", "font-weight": "600" }, String(total));
   const centerSub = svgEl("text", { x: cx, y: cy + 16, "text-anchor": "middle", fill: "var(--muted)", "font-size": "11" }, "total items");
   svg.append(centerText, centerSub);
 
@@ -741,9 +872,9 @@ function renderPacmanBreakdown(summary) {
   cleanBtn.textContent = `Clean ${reasons.orphan} Orphan${reasons.orphan === 1 ? "" : "s"}`;
 
   const stacked = el("div", { class: "stacked-bar", role: "img", "aria-label": `Explicit ${reasons.explicit}, Dependencies ${reasons.dependency}, Orphans ${reasons.orphan}` }, [
-    el("div", { style: `width:${(reasons.explicit / totalPac) * 100}%;background:#1793d1`, title: `Explicit: ${reasons.explicit}` }),
-    el("div", { style: `width:${(reasons.dependency / totalPac) * 100}%;background:#3b82f688`, title: `Dependencies: ${reasons.dependency}` }),
-    el("div", { style: `width:${(reasons.orphan / totalPac) * 100}%;background:#fbbf24`, title: `Orphans: ${reasons.orphan}` }),
+    el("div", { style: `width:${(reasons.explicit / totalPac) * 100}%;background:var(--accent)`, title: `Explicit: ${reasons.explicit}` }),
+    el("div", { style: `width:${(reasons.dependency / totalPac) * 100}%;background:color-mix(in oklab, var(--accent) 38%, var(--surface-2))`, title: `Dependencies: ${reasons.dependency}` }),
+    el("div", { style: `width:${(reasons.orphan / totalPac) * 100}%;background:var(--warning)`, title: `Orphans: ${reasons.orphan}` }),
   ]);
 
   const reasonLegend = el("div", { class: "pill-list" }, [
@@ -831,15 +962,15 @@ function renderTimelineChart() {
     g.append(svgEl("title", {}, `${d.date}: +${d.installed} installed, ↑${d.upgraded} upgraded, -${d.removed} removed (total ${total})`));
     if (hInst > 0) {
       yCur -= hInst;
-      g.append(svgEl("rect", { x, y: yCur, width: barW, height: Math.max(2, hInst), rx: 2, fill: "#22c55e" }));
+      g.append(svgEl("rect", { x, y: yCur, width: barW, height: Math.max(2, hInst), rx: 2, fill: "var(--success)" }));
     }
     if (hUpg > 0) {
       yCur -= hUpg;
-      g.append(svgEl("rect", { x, y: yCur, width: barW, height: Math.max(2, hUpg), rx: 2, fill: "#38bdf8" }));
+      g.append(svgEl("rect", { x, y: yCur, width: barW, height: Math.max(2, hUpg), rx: 2, fill: "var(--accent)" }));
     }
     if (hRem > 0) {
       yCur -= hRem;
-      g.append(svgEl("rect", { x, y: yCur, width: barW, height: Math.max(2, hRem), rx: 2, fill: "#f87171" }));
+      g.append(svgEl("rect", { x, y: yCur, width: barW, height: Math.max(2, hRem), rx: 2, fill: "var(--danger)" }));
     }
     svg.append(g);
   });
@@ -848,9 +979,9 @@ function renderTimelineChart() {
   svg.append(svgEl("text", { x: w - 10, y: h - 4, "text-anchor": "end", fill: "var(--muted)", "font-size": "10" }, days[days.length - 1]?.date || ""));
 
   const legend = el("div", { class: "pill-list", style: "margin-top:0.5rem" }, [
-    el("span", { class: "badge", text: "■ Installed / Curl / Bin", style: "color:#22c55e" }),
-    el("span", { class: "badge", text: "■ Upgraded", style: "color:#38bdf8" }),
-    el("span", { class: "badge", text: "■ Removed", style: "color:#f87171" }),
+    el("span", { class: "badge" }, [el("span", { class: "swatch", style: "background:var(--success)" }), "Installed / Curl / Bin"]),
+    el("span", { class: "badge" }, [el("span", { class: "swatch", style: "background:var(--accent)" }), "Upgraded"]),
+    el("span", { class: "badge" }, [el("span", { class: "swatch", style: "background:var(--danger)" }), "Removed"]),
   ]);
 
   box.replaceChildren(svg, legend);
@@ -987,11 +1118,22 @@ function renderPackagesView() {
           ? el("span", { class: "badge badge-warning", text: "Orphan" })
           : el("span", { class: "badge", text: item.install_reason || "—" });
 
+      const hasRowIcon = (item.source === "bin" || item.source === "desktop") && item.details?.icon && item.details.icon !== "application-x-executable";
+      const titleBlock = hasRowIcon
+        ? el("div", { class: "bin-cmd-cell" }, [
+            makeRowIconEl(item.details.icon, item.name),
+            el("div", {}, [
+              el("button", { type: "button", class: "row-title-btn", text: item.name, onClick: () => openDetailDialog(item) }),
+              el("div", { class: "row-sub", text: item.description || (item.bins || []).join(", ") }),
+            ]),
+          ])
+        : [
+            el("button", { type: "button", class: "row-title-btn", text: item.name, onClick: () => openDetailDialog(item) }),
+            el("div", { class: "row-sub", text: item.description || (item.bins || []).join(", ") }),
+          ];
+
       return el("tr", {}, [
-        el("td", {}, [
-          el("button", { type: "button", class: "row-title-btn", text: item.name, onClick: () => openDetailDialog(item) }),
-          el("div", { class: "row-sub", text: item.description || (item.bins || []).join(", ") }),
-        ]),
+        el("td", {}, titleBlock),
         el("td", {}, el("span", { class: `badge ${meta.badge}`, text: item.source_label })),
         el("td", { class: "mono", text: item.version || "—" }),
         el("td", {}, reasonBadge),
@@ -1115,6 +1257,25 @@ function openDetailDialog(item) {
     binsContent.append(el("p", { class: "muted", text: "No binaries recorded for this entry." }));
   }
 
+  if (details.icon) {
+    const iconBox = el("div", { class: "icon-preview-box", "aria-hidden": "true" });
+    renderIconIntoBox(iconBox, details.icon, "⌘");
+    binsContent.append(
+      el("h3", { text: "App Icon", style: "margin:0.5rem 0 0;font-size:0.95rem" }),
+      el("div", { class: "promote-item" }, [
+        el("div", { class: "bin-cmd-cell" }, [iconBox, el("code", { text: details.icon })]),
+        item.source === "bin" && details.bin_path && el("button", {
+          type: "button",
+          class: "btn btn-sm btn-secondary",
+          text: details.has_custom_icon ? "Edit Icon" : "Set Icon",
+          onClick: () => {
+            dialog.close();
+            openBinIconDialog(item);
+          },
+        }),
+      ])
+    );
+  }
   if (desktopFiles.length) {
     binsContent.append(el("h3", { text: "Desktop Entries", style: "margin:0.5rem 0 0;font-size:0.95rem" }));
     for (const df of desktopFiles) {
@@ -1131,6 +1292,15 @@ function openDetailDialog(item) {
 
   const footer = document.getElementById("pkg-detail-footer");
   footer.replaceChildren(
+    item.source === "bin" && details.bin_path && el("button", {
+      type: "button",
+      class: "btn btn-secondary",
+      text: details.has_custom_icon ? "Edit Icon" : "+ Set Icon",
+      onClick: () => {
+        dialog.close();
+        openBinIconDialog(item);
+      },
+    }),
     item.can_put_in_bin && item.primary_exec_path && el("button", {
       type: "button",
       class: "btn btn-secondary",
@@ -1192,27 +1362,27 @@ function renderDepGraphSvg(centerName, deps, reqBy) {
   const rows = Math.max(1, left.length, right.length);
   const h = Math.max(140, rows * 30 + 24);
   const w = 720;
-  const svg = svgEl("svg", { viewBox: `0 0 ${w} ${h}`, style: "width:100%;height:auto;background:var(--surface-2);border-radius:10px;border:1px solid var(--border)" });
+  const svg = svgEl("svg", { viewBox: `0 0 ${w} ${h}`, style: "width:100%;height:auto;background:var(--surface-2);border-radius:8px;border:1px solid var(--border)" });
 
   const cx = w / 2;
   const cy = h / 2;
 
   left.forEach((name, idx) => {
     const y = ((idx + 1) / (left.length + 1)) * h;
-    svg.append(svgEl("path", { d: `M 165 ${y} C 240 ${y}, 260 ${cy}, ${cx - 80} ${cy}`, fill: "none", stroke: "#2dd4bf88", "stroke-width": 1.6 }));
-    svg.append(svgEl("rect", { x: 14, y: y - 11, width: 150, height: 22, rx: 6, fill: "var(--surface)", stroke: "#2dd4bf" }));
+    svg.append(svgEl("path", { d: `M 165 ${y} C 240 ${y}, 260 ${cy}, ${cx - 80} ${cy}`, fill: "none", stroke: "color-mix(in oklab, var(--accent-2) 55%, transparent)", "stroke-width": 1.4 }));
+    svg.append(svgEl("rect", { x: 14, y: y - 11, width: 150, height: 22, rx: 5, fill: "var(--surface)", stroke: "var(--accent-2)" }));
     svg.append(svgEl("text", { x: 89, y: y + 4, "text-anchor": "middle", fill: "currentColor", "font-size": "11" }, name.slice(0, 19)));
   });
 
   right.forEach((name, idx) => {
     const y = ((idx + 1) / (right.length + 1)) * h;
-    svg.append(svgEl("path", { d: `M ${cx + 80} ${cy} C 460 ${cy}, 480 ${y}, 555 ${y}`, fill: "none", stroke: "#38bdf888", "stroke-width": 1.6 }));
-    svg.append(svgEl("rect", { x: 555, y: y - 11, width: 150, height: 22, rx: 6, fill: "var(--surface)", stroke: "#38bdf8" }));
+    svg.append(svgEl("path", { d: `M ${cx + 80} ${cy} C 460 ${cy}, 480 ${y}, 555 ${y}`, fill: "none", stroke: "color-mix(in oklab, var(--accent) 55%, transparent)", "stroke-width": 1.4 }));
+    svg.append(svgEl("rect", { x: 555, y: y - 11, width: 150, height: 22, rx: 5, fill: "var(--surface)", stroke: "var(--accent)" }));
     svg.append(svgEl("text", { x: 630, y: y + 4, "text-anchor": "middle", fill: "currentColor", "font-size": "11" }, name.slice(0, 19)));
   });
 
-  svg.append(svgEl("rect", { x: cx - 80, y: cy - 17, width: 160, height: 34, rx: 9, fill: "var(--accent)" }));
-  svg.append(svgEl("text", { x: cx, y: cy + 5, "text-anchor": "middle", fill: "#ffffff", "font-size": "12", "font-weight": "700" }, centerName.slice(0, 20)));
+  svg.append(svgEl("rect", { x: cx - 80, y: cy - 17, width: 160, height: 34, rx: 7, fill: "var(--accent-solid)" }));
+  svg.append(svgEl("text", { x: cx, y: cy + 5, "text-anchor": "middle", fill: "var(--accent-fg)", "font-size": "12", "font-weight": "600" }, centerName.slice(0, 20)));
   return svg;
 }
 
@@ -1706,6 +1876,60 @@ function renderCurlStagedInstaller(staged) {
   methodSel.value = staged.is_archive ? "opt_symlink" : "copy";
 
   const desktopChk = el("input", { type: "checkbox" });
+  let desktopTouched = false;
+  desktopChk.addEventListener("change", () => {
+    desktopTouched = true;
+  });
+
+  const iconPreview = el("div", { class: "icon-preview-box", "aria-hidden": "true", text: "⌘" });
+  const iconInput = el("input", {
+    type: "text",
+    class: "input",
+    list: "icon-theme-suggestions",
+    autocorrect: "off",
+    autocapitalize: "none",
+    spellcheck: "false",
+    placeholder: "/path/to/icon.png or utilities-terminal",
+  });
+  const iconFileInput = el("input", {
+    type: "file",
+    class: "visually-hidden",
+    tabindex: "-1",
+    "aria-hidden": "true",
+    accept: ".svg,.svgz,.png,.jpg,.jpeg,.webp,.ico,.xpm,image/*",
+  });
+  const clearIconBtn = el("button", { type: "button", class: "btn btn-ghost btn-sm", text: "Clear", hidden: true });
+  const browseIconBtn = el("button", { type: "button", class: "btn btn-secondary btn-sm", text: "Browse Icon" });
+  const iconCandsBox = el("div", { class: "icon-candidates-row", hidden: true });
+  const iconPickerRow = el("div", { class: "icon-picker-row" }, [iconPreview, iconInput, iconFileInput, browseIconBtn, clearIconBtn]);
+
+  const applyCurlIcon = (val) => {
+    const clean = String(val || "").trim();
+    iconInput.value = clean;
+    renderIconIntoBox(iconPreview, clean, "⌘");
+    clearIconBtn.hidden = !clean;
+    if (clean && !desktopTouched) desktopChk.checked = true;
+    renderIconCandidateChips(iconCandsBox, staged.icon_candidates || [], clean, applyCurlIcon);
+  };
+
+  iconInput.addEventListener("input", () => applyCurlIcon(iconInput.value));
+  clearIconBtn.addEventListener("click", () => applyCurlIcon(""));
+  browseIconBtn.addEventListener("click", async () => {
+    const chosen = await pickOrUploadIcon(iconFileInput);
+    if (chosen) applyCurlIcon(chosen);
+  });
+  iconFileInput.addEventListener("change", async () => {
+    const f = iconFileInput.files?.[0];
+    if (!f) return;
+    try {
+      applyCurlIcon(await uploadIconFile(f));
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  wireIconDropTarget(iconPickerRow, applyCurlIcon);
+  renderIconCandidateChips(iconCandsBox, staged.icon_candidates || [], "", applyCurlIcon);
+
   const candSelect = el("select", { class: "select" }, cands.map((c, idx) =>
     el("option", { value: String(idx), text: `${c.rel_path} (${c.kind}, ${formatBytes(c.size_bytes)})` })
   ));
@@ -1735,8 +1959,10 @@ function renderCurlStagedInstaller(staged) {
             opt_folder_name: staged.suggested_name,
             extracted_root: staged.extracted_dir || "",
             create_desktop: desktopChk.checked,
+            icon: iconInput.value.trim(),
           }),
         });
+        state.iconRev += 1;
         showToast(`Installed '${res.cmd_name}' at ${res.bin_path}`, "success");
         await refreshAppState({ silent: true });
         switchView("bin");
@@ -1758,6 +1984,12 @@ function renderCurlStagedInstaller(staged) {
         el("div", { class: "field" }, [el("label", { text: "Target Bin Folder" }), targetDirSel]),
       ]),
       el("div", { class: "field" }, [el("label", { text: "Install Layout" }), methodSel]),
+      el("div", { class: "field" }, [
+        el("label", { text: "App Icon (optional)" }),
+        el("span", { class: "hint", text: "Image file (.svg, .png, .webp, .ico) or theme icon name." }),
+        iconPickerRow,
+        iconCandsBox,
+      ]),
       el("label", { class: "checkbox-row" }, [desktopChk, el("span", { text: "Create KDE Application Menu (.desktop) shortcut" })]),
       el("div", {}, installBtn),
     ])
@@ -1868,9 +2100,48 @@ function renderScriptPostRun(result) {
 }
 
 // ---------- View 4: Bin Manager ----------
+let binFormDesktopTouched = false;
+let binFormIconCandidates = [];
+let iconInspectSeq = 0;
+
+function applyBinFormIcon(val) {
+  const clean = String(val || "").trim();
+  const inp = document.getElementById("bin-icon-input");
+  const clearBtn = document.getElementById("btn-bin-clear-icon");
+  const deskChk = document.getElementById("bin-create-desktop");
+  if (inp) inp.value = clean;
+  renderIconIntoBox(document.getElementById("bin-icon-preview-box"), clean, "⌘");
+  if (clearBtn) clearBtn.hidden = !clean;
+  if (clean && deskChk && !binFormDesktopTouched) deskChk.checked = true;
+  renderIconCandidateChips(document.getElementById("bin-icon-candidates"), binFormIconCandidates, clean, applyBinFormIcon);
+}
+
 function setupBinManager() {
   const dropzone = document.getElementById("bin-dropzone");
   const form = document.getElementById("bin-install-form");
+  const iconInput = document.getElementById("bin-icon-input");
+  const iconFileInput = document.getElementById("bin-icon-file-input");
+  const desktopChk = document.getElementById("bin-create-desktop");
+
+  desktopChk.addEventListener("change", () => {
+    binFormDesktopTouched = true;
+  });
+  iconInput.addEventListener("input", () => applyBinFormIcon(iconInput.value));
+  document.getElementById("btn-bin-clear-icon").addEventListener("click", () => applyBinFormIcon(""));
+  document.getElementById("btn-bin-browse-icon").addEventListener("click", async () => {
+    const chosen = await pickOrUploadIcon(iconFileInput);
+    if (chosen) applyBinFormIcon(chosen);
+  });
+  iconFileInput.addEventListener("change", async () => {
+    const f = iconFileInput.files?.[0];
+    if (!f) return;
+    try {
+      applyBinFormIcon(await uploadIconFile(f));
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  wireIconDropTarget(document.getElementById("bin-icon-drop-row"), applyBinFormIcon);
 
   document.getElementById("btn-bin-browse-file").addEventListener("click", async (e) => {
     e.stopPropagation();
@@ -1910,6 +2181,15 @@ function setupBinManager() {
     dropzone.classList.remove("is-dragover");
     const files = e.dataTransfer?.files;
     if (files?.length) {
+      if (isIconFilePath(files[0].name)) {
+        try {
+          applyBinFormIcon(await uploadIconFile(files[0]));
+          showToast(`Selected icon ${files[0].name}`, "info");
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+        return;
+      }
       const fd = new FormData();
       fd.append("file", files[0]);
       try {
@@ -1926,8 +2206,20 @@ function setupBinManager() {
   // Native Qt Dolphin drop hook
   window.archvaultOnNativeDrop = (paths) => {
     if (Array.isArray(paths) && paths.length > 0) {
+      const first = paths[0];
+      if (isIconFilePath(first)) {
+        const iconDlg = document.getElementById("bin-icon-dialog");
+        if (iconDlg?.open && window.archvaultApplyModalIcon) {
+          window.archvaultApplyModalIcon(first);
+        } else {
+          switchView("bin");
+          applyBinFormIcon(first);
+        }
+        showToast("Selected app icon image.", "info");
+        return;
+      }
       switchView("bin");
-      inspectAndFillBinForm(paths[0]);
+      inspectAndFillBinForm(first);
     }
   };
 
@@ -1944,12 +2236,17 @@ function setupBinManager() {
           bin_dir: document.getElementById("bin-target-dir").value,
           method: document.getElementById("bin-method").value,
           source_type: "local",
-          create_desktop: document.getElementById("bin-create-desktop").checked,
+          create_desktop: desktopChk.checked,
           terminal_app: document.getElementById("bin-terminal-app").checked,
+          icon: iconInput.value.trim(),
         }),
       });
+      state.iconRev += 1;
       showToast(`Installed '${res.cmd_name}' into ${res.bin_path}`, "success");
+      binFormDesktopTouched = false;
+      binFormIconCandidates = [];
       form.reset();
+      applyBinFormIcon("");
       syncSettingsUI();
       await refreshAppState({ silent: true });
     } catch (err) {
@@ -1972,6 +2269,190 @@ function setupBinManager() {
       showToast(err.message, "error");
     }
   });
+
+  setupBinIconDialog();
+}
+
+function setupBinIconDialog() {
+  const dialog = document.getElementById("bin-icon-dialog");
+  const form = document.getElementById("bin-icon-form");
+  const iconInput = document.getElementById("bin-icon-modal-input");
+  const fileInput = document.getElementById("bin-icon-modal-file");
+  const previewBox = document.getElementById("bin-icon-modal-preview");
+  const statusEl = document.getElementById("bin-icon-modal-status");
+  const deskChk = document.getElementById("bin-icon-modal-desktop");
+  const deskFields = document.getElementById("bin-icon-modal-desktop-fields");
+  const nameInput = document.getElementById("bin-icon-modal-name");
+  const termChk = document.getElementById("bin-icon-modal-terminal");
+  const clearBtn = document.getElementById("btn-bin-icon-modal-clear");
+  const saveBtn = document.getElementById("btn-bin-icon-modal-save");
+  const candsBox = document.getElementById("bin-icon-modal-cands");
+  const presetsBox = document.getElementById("bin-icon-modal-presets");
+
+  let modalIconCands = [];
+  let modalPresets = [];
+
+  const syncModalPreview = (rawVal) => {
+    const clean = String(rawVal || "").trim();
+    renderIconIntoBox(previewBox, clean, "⌘");
+    statusEl.textContent = clean ? `Selected icon: ${clean}` : "No custom icon selected (will use default fallback)";
+    renderIconCandidateChips(candsBox, modalIconCands, clean, setModalIcon);
+    renderIconCandidateChips(presetsBox, modalPresets, clean, setModalIcon);
+  };
+
+  const setModalIcon = (val) => {
+    const clean = String(val || "").trim();
+    iconInput.value = clean;
+    syncModalPreview(clean);
+  };
+
+  window.archvaultApplyModalIcon = setModalIcon;
+  window.archvaultSetModalIconLists = (cands, presets) => {
+    modalIconCands = cands || [];
+    modalPresets = presets || [];
+    syncModalPreview(iconInput.value);
+  };
+
+  deskChk.addEventListener("change", () => {
+    deskFields.hidden = !deskChk.checked;
+  });
+  iconInput.addEventListener("input", () => syncModalPreview(iconInput.value));
+  document.getElementById("bin-icon-x").addEventListener("click", () => dialog.close(""));
+  document.getElementById("btn-bin-icon-modal-cancel").addEventListener("click", () => dialog.close(""));
+
+  document.getElementById("btn-bin-icon-modal-browse").addEventListener("click", async () => {
+    const chosen = await pickOrUploadIcon(fileInput);
+    if (chosen) setModalIcon(chosen);
+  });
+  fileInput.addEventListener("change", async () => {
+    const f = fileInput.files?.[0];
+    if (!f) return;
+    try {
+      setModalIcon(await uploadIconFile(f));
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  wireIconDropTarget(document.getElementById("bin-icon-modal-drop"), setModalIcon);
+
+  clearBtn.addEventListener("click", async () => {
+    if (!state.iconTargetBin) return;
+    clearBtn.disabled = true;
+    saveBtn.disabled = true;
+    try {
+      const res = await apiJson("/api/bin/icon", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          bin_path: state.iconTargetBin,
+          icon: "",
+          create_desktop: deskChk.checked,
+          desktop_file: state.iconModalDesktopFile,
+        }),
+      });
+      state.iconRev += 1;
+      dialog.close("");
+      showToast(res.message || "Removed custom icon.", "success");
+      await refreshAppState({ silent: true });
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      clearBtn.disabled = false;
+      saveBtn.disabled = false;
+    }
+  });
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.iconTargetBin) return;
+    saveBtn.disabled = true;
+    clearBtn.disabled = true;
+    try {
+      const res = await apiJson("/api/bin/icon", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          bin_path: state.iconTargetBin,
+          icon: iconInput.value.trim(),
+          create_desktop: deskChk.checked,
+          app_name: nameInput.value.trim(),
+          terminal_app: termChk.checked,
+          desktop_file: state.iconModalDesktopFile,
+        }),
+      });
+      state.iconRev += 1;
+      dialog.close("");
+      showToast(res.message || "Updated app bin icon.", "success");
+      await refreshAppState({ silent: true });
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      saveBtn.disabled = false;
+      clearBtn.disabled = false;
+    }
+  });
+}
+
+async function openBinIconDialog(item) {
+  const d = item.details || {};
+  const binPath = d.bin_path;
+  if (!binPath) return;
+
+  const dialog = document.getElementById("bin-icon-dialog");
+  const reqId = ++iconInspectSeq;
+  state.iconTargetBin = binPath;
+  state.iconModalDesktopFile = (d.desktop_files && d.desktop_files[0]) || "";
+
+  document.getElementById("bin-icon-title").textContent = `App Bin Icon — ${item.name}`;
+  document.getElementById("bin-icon-subtitle").textContent = binPath;
+
+  const currentKnown = d.has_custom_icon ? d.icon : "";
+  const deskChk = document.getElementById("bin-icon-modal-desktop");
+  const deskLabel = document.getElementById("bin-icon-modal-desktop-label");
+  const deskFields = document.getElementById("bin-icon-modal-desktop-fields");
+  const clearBtn = document.getElementById("btn-bin-icon-modal-clear");
+  const candsWrap = document.getElementById("bin-icon-modal-cands-wrap");
+
+  deskChk.checked = true;
+  deskFields.hidden = false;
+  deskLabel.textContent = state.iconModalDesktopFile
+    ? `Update Icon in linked .desktop launcher (${state.iconModalDesktopFile.split("/").pop()})`
+    : "Also create KDE App Menu (.desktop) shortcut";
+  document.getElementById("bin-icon-modal-name").value = item.name;
+  document.getElementById("bin-icon-modal-terminal").checked = false;
+  clearBtn.hidden = !d.has_custom_icon;
+  candsWrap.hidden = true;
+
+  window.archvaultApplyModalIcon?.(currentKnown);
+  window.archvaultSetModalIconLists?.([], state.iconSuggestions);
+  openModalDialog(dialog);
+
+  try {
+    const ctx = await apiJson("/api/bin/icon-inspect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bin_path: binPath }),
+    });
+    if (reqId !== iconInspectSeq || !dialog.open) return;
+
+    state.iconModalDesktopFile = ctx.desktop_file || "";
+    deskLabel.textContent = ctx.desktop_file
+      ? `Update Icon in linked .desktop launcher (${ctx.desktop_file.split("/").pop()})`
+      : "Also create KDE App Menu (.desktop) shortcut";
+    document.getElementById("bin-icon-modal-name").value = ctx.app_name || item.name;
+    document.getElementById("bin-icon-modal-terminal").checked = Boolean(ctx.terminal_app);
+    clearBtn.hidden = !ctx.has_custom_icon;
+
+    const cands = ctx.icon_candidates || [];
+    candsWrap.hidden = cands.length === 0;
+    const initIcon = ctx.has_custom_icon ? ctx.current_icon : "";
+    window.archvaultApplyModalIcon?.(initIcon);
+    window.archvaultSetModalIconLists?.(cands, ctx.theme_suggestions || state.iconSuggestions);
+  } catch (err) {
+    if (reqId === iconInspectSeq) {
+      showToast(`Could not inspect icon context: ${err.message}`, "error");
+    }
+  }
 }
 
 async function inspectAndFillBinForm(path) {
@@ -1983,6 +2464,13 @@ async function inspectAndFillBinForm(path) {
     });
     document.getElementById("bin-source-path").value = info.path;
     document.getElementById("bin-cmd-name").value = info.suggested_cmd;
+    binFormIconCandidates = info.icon_candidates || [];
+    renderIconCandidateChips(
+      document.getElementById("bin-icon-candidates"),
+      binFormIconCandidates,
+      document.getElementById("bin-icon-input").value,
+      applyBinFormIcon
+    );
     const methodSel = document.getElementById("bin-method");
     if (info.is_dir || info.name.match(/\.(tar\.|tgz|zip|7z)/i)) methodSel.value = "opt_symlink";
     else if (info.kind === "python-script" || info.kind === "js-script") methodSel.value = "wrapper";
@@ -1998,6 +2486,9 @@ async function inspectAndFillBinForm(path) {
 
 function prefillPutInBin(execPath, suggestedName) {
   switchView("bin");
+  binFormDesktopTouched = false;
+  binFormIconCandidates = [];
+  applyBinFormIcon("");
   document.getElementById("bin-source-path").value = execPath;
   document.getElementById("bin-cmd-name").value = (suggestedName || "").replace(/[^A-Za-z0-9._+-]/g, "-") || "app";
   document.getElementById("bin-method").value = "symlink";
@@ -2073,10 +2564,13 @@ function renderBinView() {
         : el("span", { class: "badge", text: d.kind || "file" });
 
       return el("tr", {}, [
-        el("td", {}, [
-          el("button", { type: "button", class: "row-title-btn", text: item.name, onClick: () => openDetailDialog(item) }),
-          d.source_url && el("div", { class: "row-sub", text: d.source_url }),
-        ]),
+        el("td", {}, el("div", { class: "bin-cmd-cell" }, [
+          makeRowIconEl(d.icon, item.name),
+          el("div", {}, [
+            el("button", { type: "button", class: "row-title-btn", text: item.name, onClick: () => openDetailDialog(item) }),
+            d.source_url && el("div", { class: "row-sub", text: d.source_url }),
+          ]),
+        ])),
         el("td", {}, el("span", { class: "badge badge-bin", text: item.source_label })),
         el("td", {}, kindBadge),
         el("td", {}, [
@@ -2090,6 +2584,12 @@ function renderBinView() {
             class: "btn btn-sm btn-warning",
             text: "Fix +x",
             onClick: () => runBinAction(d.bin_path, "chmod").catch((e) => showToast(e.message, "error")),
+          }),
+          el("button", {
+            type: "button",
+            class: "btn btn-sm btn-secondary",
+            text: d.has_custom_icon ? "Icon" : "+ Icon",
+            onClick: () => openBinIconDialog(item),
           }),
           el("button", {
             type: "button",
@@ -2415,5 +2915,5 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupBinManager();
   setupSettingsAndModals();
 
-  await Promise.all([loadInventory(false), loadHistory()]);
+  await Promise.all([loadInventory(false), loadHistory(), loadIconSuggestions()]);
 });

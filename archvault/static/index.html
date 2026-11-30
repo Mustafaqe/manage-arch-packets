@@ -285,6 +285,30 @@
                 </div>
               </div>
 
+              <div class="field">
+                <label for="bin-icon-input">App Icon (optional)</label>
+                <span id="bin-icon-hint" class="hint">Image file (.svg, .png, .webp, .ico) or theme icon name (e.g. utilities-terminal).</span>
+                <div class="icon-picker-row" id="bin-icon-drop-row">
+                  <div class="icon-preview-box" id="bin-icon-preview-box" aria-hidden="true">⌘</div>
+                  <input
+                    type="text"
+                    id="bin-icon-input"
+                    name="icon"
+                    class="input"
+                    list="icon-theme-suggestions"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    aria-describedby="bin-icon-hint"
+                    placeholder="/path/to/icon.png or utilities-terminal"
+                  >
+                  <input type="file" id="bin-icon-file-input" class="visually-hidden" tabindex="-1" aria-hidden="true" accept=".svg,.svgz,.png,.jpg,.jpeg,.webp,.ico,.xpm,image/*">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-bin-browse-icon">Browse Icon</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-bin-clear-icon" hidden>Clear</button>
+                </div>
+                <div id="bin-icon-candidates" class="icon-candidates-row" hidden></div>
+              </div>
+
               <div class="form-actions">
                 <button type="submit" class="btn btn-primary">Install to Bin &amp; Track</button>
               </div>
@@ -539,6 +563,88 @@
       </form>
     </div>
   </dialog>
+
+  <dialog id="bin-icon-dialog" closedby="any" aria-labelledby="bin-icon-title">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <div>
+          <h1 id="bin-icon-title" class="dialog-title">App Bin Icon &amp; Launcher</h1>
+          <div id="bin-icon-subtitle" class="muted mono"></div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-icon" id="bin-icon-x" aria-label="Close">✕</button>
+      </div>
+      <form id="bin-icon-form" class="dialog-form" novalidate>
+        <div class="dialog-body">
+          <div class="icon-modal-hero" id="bin-icon-modal-drop">
+            <div class="icon-preview-box icon-preview-lg" id="bin-icon-modal-preview" aria-hidden="true">⌘</div>
+            <div class="icon-modal-hero-meta">
+              <strong id="bin-icon-modal-status">No custom icon selected</strong>
+              <div class="hint" id="bin-icon-modal-desktop-status">Drop an image file (.svg, .png, .webp, .ico) here, browse disk, or choose a preset below.</div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="bin-icon-modal-input">Icon File Path or Theme Name</label>
+            <span id="bin-icon-modal-hint" class="hint">Local image files are stored cleanly in ~/.local/share/icons/archvault.</span>
+            <div class="icon-picker-row">
+              <input
+                type="text"
+                id="bin-icon-modal-input"
+                name="icon"
+                class="input"
+                list="icon-theme-suggestions"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                aria-describedby="bin-icon-modal-hint"
+                placeholder="/path/to/icon.png or utilities-terminal"
+                autofocus
+              >
+              <input type="file" id="bin-icon-modal-file" class="visually-hidden" tabindex="-1" aria-hidden="true" accept=".svg,.svgz,.png,.jpg,.jpeg,.webp,.ico,.xpm,image/*">
+              <button type="button" class="btn btn-secondary" id="btn-bin-icon-modal-browse">Browse Image</button>
+            </div>
+          </div>
+
+          <div class="field" id="bin-icon-modal-cands-wrap" hidden>
+            <span class="field-label-text">Detected Icons in App Folder</span>
+            <div id="bin-icon-modal-cands" class="icon-candidates-row"></div>
+          </div>
+
+          <div class="field" id="bin-icon-modal-presets-wrap">
+            <span class="field-label-text">Quick Theme Icons</span>
+            <div id="bin-icon-modal-presets" class="icon-candidates-row"></div>
+          </div>
+
+          <div class="field">
+            <label class="checkbox-row" for="bin-icon-modal-desktop">
+              <input type="checkbox" id="bin-icon-modal-desktop" name="create_desktop" checked>
+              <span id="bin-icon-modal-desktop-label">Create / update KDE App Menu (.desktop) shortcut</span>
+            </label>
+          </div>
+
+          <div class="form-grid-2" id="bin-icon-modal-desktop-fields">
+            <div class="field">
+              <label for="bin-icon-modal-name">Launcher Display Name</label>
+              <input type="text" id="bin-icon-modal-name" name="app_name" class="input" placeholder="App Name">
+            </div>
+            <div class="field checkbox-stack">
+              <label class="checkbox-row" for="bin-icon-modal-terminal">
+                <input type="checkbox" id="bin-icon-modal-terminal" name="terminal_app">
+                <span>Runs inside Terminal</span>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="dialog-footer">
+          <button type="button" class="btn btn-danger" id="btn-bin-icon-modal-clear" hidden>Remove Icon</button>
+          <button type="button" class="btn btn-secondary" id="btn-bin-icon-modal-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-bin-icon-modal-save">Save Icon</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <datalist id="icon-theme-suggestions"></datalist>
 
   <!-- ACCESSIBLE PERSISTENT TOAST REGION -->
   <div id="toast-region" class="toast-region" role="region" aria-label="Notifications"></div>

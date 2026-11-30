@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from archvault.db import Database
-from archvault.scanners import detect_file_kind, parse_human_size, parse_pacman_history, scan_all
+from archvault.scanners import detect_file_kind, parse_human_size, parse_pacman_history, scan_all, scan_bin_folders
 
 
 def test_parse_human_size() -> None:
@@ -49,3 +49,53 @@ def test_live_pacman_and_system_scan(tmp_path: Path) -> None:
     hist = parse_pacman_history(limit=50)
     assert len(hist["events"]) > 0
     assert hist["totals"]["installed"] > 0
+
+
+def test_scan_bin_folders_reports_icons_and_dedupes_desktops(tmp_path: Path, monkeypatch) -> None:
+    fake_home = tmp_path / "home"
+    bin_dir = fake_home / ".local" / "bin"
+    apps_dir = fake_home / ".local" / "share" / "applications"
+    bin_dir.mkdir(parents=True)
+    apps_dir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    app_a = bin_dir / "alpha"
+    app_a.write_text("#!/bin/sh\necho a\n", encoding="utf-8")
+    os.chmod(app_a, 0o755)
+
+    app_b = bin_dir / "beta"
+    app_b.write_text("#!/bin/sh\necho b\n", encoding="utf-8")
+    os.chmod(app_b, 0o755)
+
+    icon_file = tmp_path / "alpha.svg"
+    icon_file.write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+
+    (apps_dir / "alpha.desktop").write_text(
+        f"[Desktop Entry]\nType=Application\nName=Alpha\nExec={app_a}\nIcon={icon_file}\n",
+        encoding="utf-8",
+    )
+    (apps_dir / "beta.desktop").write_text(
+        f"[Desktop Entry]\nType=Application\nName=Beta\nExec={app_b}\nIcon=application-x-executable\n",
+        encoding="utf-8",
+    )
+
+    db = Database(tmp_path / "bin_icons.db")
+    db.add_tracked_app(
+        {
+            "name": "Alpha",
+            "bin_name": "alpha",
+            "source_type": "local",
+            "install_method": "copy",
+            "bin_path": str(app_a),
+            "icon": str(icon_file),
+            "desktop_file": str(apps_dir / "alpha.desktop"),
+        }
+    )
+
+    items = {i["name"]: i for i in scan_bin_folders(db)}
+    assert items["alpha"]["details"]["desktop_files"] == [str(apps_dir / "alpha.desktop")]
+    assert items["alpha"]["details"]["icon"] == str(icon_file)
+    assert items["alpha"]["details"]["has_custom_icon"] is True
+
+    assert items["beta"]["details"]["icon"] == "application-x-executable"
+    assert items["beta"]["details"]["has_custom_icon"] is False
