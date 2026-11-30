@@ -28,3 +28,8 @@ archvault            # Native PyQt6 QtWebEngine desktop window
 archvault --browser  # Open in default web browser
 archvault --headless # Run local API server only
 ```
+
+## Install 
+```bash
+cd scripts
+./install-desktop.sh
