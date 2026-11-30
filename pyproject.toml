@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "archvault"
+version = "0.1.0"
+description = "Arch Linux package, curl, and bin manager with download/uninstall tracking and visualizations"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "Flask>=3.0",
+]
+
+[project.scripts]
+archvault = "archvault.main:main"
+
+[tool.setuptools.packages.find]
+include = ["archvault*"]
+
+[tool.setuptools.package-data]
+archvault = ["static/*", "assets/*"]

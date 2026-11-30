@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <title>ArchVault — Arch Linux Package, Curl &amp; Bin Manager</title>
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Application Sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">A</div>
+        <div>
+          <div class="brand-title">ArchVault</div>
+          <div class="brand-sub">Arch · Yay · Curl · Bin</div>
+        </div>
+      </div>
+
+      <nav class="primary-nav" aria-label="Primary">
+        <button type="button" class="nav-btn" data-view="overview" aria-current="page">
+          <span class="nav-icon" aria-hidden="true">◈</span>
+          <span>Overview &amp; Visuals</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="packages">
+          <span class="nav-icon" aria-hidden="true">⊞</span>
+          <span>All Apps &amp; Packages</span>
+          <span class="nav-badge" id="nav-count-packages">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="curl">
+          <span class="nav-icon" aria-hidden="true">⇩</span>
+          <span>Curl Studio</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="bin">
+          <span class="nav-icon" aria-hidden="true">⌘</span>
+          <span>Bin Manager</span>
+          <span class="nav-badge" id="nav-count-bin">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="history">
+          <span class="nav-icon" aria-hidden="true">◷</span>
+          <span>Download &amp; History</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="settings">
+          <span class="nav-icon" aria-hidden="true">⚙</span>
+          <span>Settings &amp; Sources</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="path-pill" id="sidebar-bin-default">Default bin: ~/.local/bin</div>
+        <button type="button" class="btn btn-secondary btn-full" id="btn-global-refresh">
+          ↻ Rescan All Sources
+        </button>
+        <a class="btn btn-ghost btn-full" href="/api/export" download="archvault-backup-manifest.json">
+          ⤓ Export Backup JSON
+        </a>
+      </div>
+    </aside>
+
+    <main class="main-content" id="main-content">
+      <header class="topbar">
+        <div>
+          <h1 class="page-title" id="page-title">Overview &amp; Visuals</h1>
+          <p class="page-subtitle" id="page-subtitle">Unified inventory across Pacman, Yay/AUR, Flatpak, Toolchains, Bin &amp; Curl</p>
+        </div>
+        <div class="topbar-actions">
+          <button type="button" class="btn btn-secondary" id="btn-open-pacman-install">+ Install Pacman / AUR</button>
+          <button type="button" class="btn btn-primary" id="btn-quick-put-bin">+ Put App in Bin</button>
+        </div>
+      </header>
+
+      <!-- VIEW: OVERVIEW -->
+      <section id="view-overview" class="view-panel" aria-label="Overview and Visualizations">
+        <div class="kpi-grid" id="kpi-grid"></div>
+
+        <div class="charts-grid">
+          <article class="card">
+            <div class="card-header">
+              <h2>Apps by Source</h2>
+              <span class="muted">Click any slice to filter</span>
+            </div>
+            <div class="donut-layout" id="source-donut-box"></div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <h2>Pacman &amp; AUR Breakdown</h2>
+              <button type="button" class="btn btn-sm btn-warning" id="btn-clean-orphans" hidden>Clean Orphans</button>
+            </div>
+            <div id="pacman-breakdown-box"></div>
+          </article>
+        </div>
+
+        <div class="charts-grid">
+          <article class="card">
+            <div class="card-header">
+              <h2>Top Largest Apps &amp; Packages</h2>
+              <span class="muted">Across all sources</span>
+            </div>
+            <div id="top-largest-box"></div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <h2>Install / Upgrade / Uninstall Timeline</h2>
+              <span class="muted">Last 60 active days</span>
+            </div>
+            <div id="activity-timeline-box"></div>
+          </article>
+        </div>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>System Health &amp; Quick Attention</h2>
+            <span class="muted" id="health-count-label">Scanning...</span>
+          </div>
+          <div id="health-alerts-box"></div>
+        </article>
+      </section>
+
+      <!-- VIEW: PACKAGES -->
+      <section id="view-packages" class="view-panel" hidden aria-label="All Apps and Packages">
+        <div class="toolbar card">
+          <div class="search-row">
+            <label for="pkg-search" class="visually-hidden">Search packages and apps</label>
+            <input type="search" id="pkg-search" class="input" placeholder="Search by name, binary, description, or repo...">
+            <label for="pkg-sort-select" class="visually-hidden">Quick sort</label>
+            <select id="pkg-sort-select" class="select">
+              <option value="name:asc">Sort: Name (A–Z)</option>
+              <option value="size:desc">Sort: Largest First</option>
+              <option value="date:desc">Sort: Most Recent</option>
+              <option value="source:asc">Sort: Source</option>
+            </select>
+          </div>
+          <div class="chip-row" id="source-filter-chips" role="group" aria-label="Filter by source"></div>
+        </div>
+
+        <div class="card table-card">
+          <div tabindex="0" role="region" aria-labelledby="pkg-table-caption" class="table-wrapper">
+            <table id="pkg-table">
+              <caption id="pkg-table-caption" class="visually-hidden">Installed packages and applications across all Arch Linux sources</caption>
+              <thead>
+                <tr>
+                  <th scope="col" data-type="text"><button type="button" data-sort="name">Name</button></th>
+                  <th scope="col" data-type="text"><button type="button" data-sort="source">Source</button></th>
+                  <th scope="col" data-type="text"><button type="button" data-sort="version">Version</button></th>
+                  <th scope="col" data-type="text"><button type="button" data-sort="reason">Reason / Type</button></th>
+                  <th scope="col" data-type="number"><button type="button" data-sort="size">Size</button></th>
+                  <th scope="col" data-type="text"><button type="button" data-sort="date">Installed / Modified</button></th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="pkg-tbody"></tbody>
+            </table>
+          </div>
+          <div class="table-footer" id="pkg-table-footer"></div>
+        </div>
+      </section>
+
+      <!-- VIEW: CURL STUDIO -->
+      <section id="view-curl" class="view-panel" hidden aria-label="Curl Installer Studio">
+        <div class="card">
+          <div class="card-header">
+            <h2>Install from Curl / URL / GitHub Release</h2>
+            <span class="muted">Inspects before running · Extracts archives · Places cleanly in bin</span>
+          </div>
+          <form id="curl-inspect-form" novalidate>
+            <div class="field">
+              <label for="curl-input">Paste a curl command, direct download URL, or GitHub owner/repo</label>
+              <span id="curl-input-hint" class="hint">Examples: <code>junegunn/fzf</code>, <code>https://github.com/sharkdp/bat</code>, <code>https://.../app.AppImage</code>, or <code>curl -fsSL https://... | sh</code></span>
+              <div class="input-action-row">
+                <input
+                  type="text"
+                  id="curl-input"
+                  class="input"
+                  required
+                  minlength="3"
+                  aria-describedby="curl-input-hint"
+                  data-error="curl-input-error"
+                  placeholder="https://github.com/owner/repo  or  curl -fsSL https://... | sh"
+                >
+                <button type="submit" class="btn btn-primary" id="btn-curl-inspect">Analyze Target</button>
+              </div>
+              <div id="curl-input-error" class="error-msg">
+                <span role="img" aria-label="Error">⚠</span> Enter a valid http(s) URL, curl command, or GitHub owner/repo.
+              </div>
+            </div>
+          </form>
+
+          <div class="quick-examples">
+            <span class="muted">Quick try:</span>
+            <button type="button" class="chip" data-curl-example="junegunn/fzf">GitHub: junegunn/fzf</button>
+            <button type="button" class="chip" data-curl-example="sharkdp/bat">GitHub: sharkdp/bat</button>
+            <button type="button" class="chip" data-curl-example="jgm/pandoc">GitHub: jgm/pandoc</button>
+          </div>
+        </div>
+
+        <div id="curl-workspace" class="stack-gap"></div>
+      </section>
+
+      <!-- VIEW: BIN MANAGER -->
+      <section id="view-bin" class="view-panel" hidden aria-label="Bin Folder Manager">
+        <div class="two-col-grid">
+          <article class="card">
+            <div class="card-header">
+              <h2>Put Any App in Bin Folder</h2>
+              <span class="muted">ELF, AppImage, Script, Archive, or Folder</span>
+            </div>
+
+            <div class="dropzone" id="bin-dropzone" tabindex="0" role="button" aria-label="Drop file here or click to browse local app">
+              <div class="dropzone-icon" aria-hidden="true">⬇</div>
+              <div class="dropzone-title">Drop any binary, AppImage, script, or .tar.gz / .zip here</div>
+              <div class="dropzone-sub">Works directly from KDE Dolphin or pick from disk</div>
+              <div class="dropzone-buttons">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-bin-browse-file">Browse File / AppImage</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-bin-browse-dir">Browse App Folder</button>
+              </div>
+            </div>
+
+            <form id="bin-install-form" class="stack-form" novalidate>
+              <div class="field">
+                <label for="bin-source-path">Local File or Folder Path</label>
+                <span id="bin-source-hint" class="hint">Absolute path on your Arch system</span>
+                <input type="text" id="bin-source-path" class="input" required aria-describedby="bin-source-hint" data-error="bin-source-error" placeholder="/home/mustafa/Downloads/MyApp.AppImage">
+                <div id="bin-source-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Select or enter an existing file or folder path.</div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="bin-cmd-name">Command Name in Bin</label>
+                  <span id="bin-cmd-hint" class="hint">How you will run it in terminal</span>
+                  <input type="text" id="bin-cmd-name" class="input" required pattern="[A-Za-z0-9][A-Za-z0-9._+\-]{0,95}" aria-describedby="bin-cmd-hint" data-error="bin-cmd-error" placeholder="myapp">
+                  <div id="bin-cmd-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Use letters, numbers, dots, underscores, or dashes (no spaces/slashes).</div>
+                </div>
+
+                <div class="field">
+                  <label for="bin-target-dir">Target Bin Folder</label>
+                  <span id="bin-target-hint" class="hint">~/.local/bin needs no password</span>
+                  <select id="bin-target-dir" class="select">
+                    <option value="~/.local/bin">~/.local/bin (User Default)</option>
+                    <option value="/usr/local/bin">/usr/local/bin (System-wide via pkexec)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="bin-method">Install Method</label>
+                  <select id="bin-method" class="select">
+                    <option value="copy">Copy into bin folder</option>
+                    <option value="move">Move into bin folder</option>
+                    <option value="symlink">Symlink (keep original in place)</option>
+                    <option value="opt_symlink">Put bundle in ~/.local/opt + symlink to bin</option>
+                    <option value="wrapper">Create bash wrapper (for .py / .js)</option>
+                  </select>
+                </div>
+
+                <div class="field checkbox-stack">
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="bin-create-desktop">
+                    <span>Also add KDE App Menu (.desktop) shortcut</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="bin-terminal-app">
+                    <span>Runs inside Terminal</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">Install to Bin &amp; Track</button>
+              </div>
+            </form>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <h2>Quick Promote from Other Folders</h2>
+              <span class="muted">Apps in Go bin, Cargo, /opt, or .desktop not yet in ~/.local/bin</span>
+            </div>
+            <div id="bin-promote-list" class="promote-list"></div>
+          </article>
+        </div>
+
+        <article class="card table-card">
+          <div class="card-header">
+            <h2>Installed Commands in Bin Folders</h2>
+            <div class="inline-controls">
+              <label for="bin-filter-input" class="visually-hidden">Filter bin commands</label>
+              <input type="search" id="bin-filter-input" class="input input-sm" placeholder="Filter bin commands...">
+            </div>
+          </div>
+          <div tabindex="0" role="region" aria-labelledby="bin-table-caption" class="table-wrapper">
+            <table id="bin-table">
+              <caption id="bin-table-caption" class="visually-hidden">Commands inside ~/.local/bin, /usr/local/bin, and custom bin directories</caption>
+              <thead>
+                <tr>
+                  <th scope="col" data-type="text"><button type="button" data-sort="name">Command</button></th>
+                  <th scope="col" data-type="text"><button type="button" data-sort="folder">Folder</button></th>
+                  <th scope="col" data-type="text"><button type="button" data-sort="kind">Type</button></th>
+                  <th scope="col" data-type="text"><button type="button" data-sort="owner">Managed By / Target</button></th>
+                  <th scope="col" data-type="number"><button type="button" data-sort="size">Size</button></th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="bin-tbody"></tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
+      <!-- VIEW: HISTORY -->
+      <section id="view-history" class="view-panel" hidden aria-label="Download and Uninstall Tracking History">
+        <div class="kpi-grid" id="history-kpi-grid"></div>
+        <div class="toolbar card">
+          <div class="search-row">
+            <label for="history-search" class="visually-hidden">Search history</label>
+            <input type="search" id="history-search" class="input" placeholder="Search package/app name or command...">
+            <label for="history-action-filter" class="visually-hidden">Filter by action</label>
+            <select id="history-action-filter" class="select">
+              <option value="all">All Actions</option>
+              <option value="installed">Installed / Curl / Bin Added</option>
+              <option value="upgraded">Upgraded</option>
+              <option value="removed">Removed / Uninstalled</option>
+              <option value="detected">Auto-Detected Snapshot Diffs</option>
+            </select>
+          </div>
+        </div>
+
+        <article class="card table-card">
+          <div tabindex="0" role="region" aria-labelledby="history-table-caption" class="table-wrapper">
+            <table id="history-table">
+              <caption id="history-table-caption" class="visually-hidden">Download, install, upgrade, and uninstall event timeline</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Timestamp</th>
+                  <th scope="col">Action</th>
+                  <th scope="col">Source</th>
+                  <th scope="col">App / Package</th>
+                  <th scope="col">Version</th>
+                  <th scope="col">Details</th>
+                </tr>
+              </thead>
+              <tbody id="history-tbody"></tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
+      <!-- VIEW: SETTINGS -->
+      <section id="view-settings" class="view-panel" hidden aria-label="Settings and Sources">
+        <div class="two-col-grid">
+          <article class="card">
+            <div class="card-header">
+              <h2>Preferences</h2>
+            </div>
+            <div class="stack-form">
+              <div class="field">
+                <label for="setting-default-bin">Default Bin Folder for Curl &amp; Local Installs</label>
+                <select id="setting-default-bin" class="select">
+                  <option value="~/.local/bin">~/.local/bin (Recommended, user-scoped)</option>
+                  <option value="/usr/local/bin">/usr/local/bin (System-wide via pkexec)</option>
+                </select>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="setting-trash-remove" checked>
+                <span>Move deleted bin/opt files to Freedesktop Trash instead of permanent delete</span>
+              </label>
+              <fieldset class="theme-fieldset">
+                <legend>Color Theme</legend>
+                <div class="segmented" role="group" aria-label="Theme preference">
+                  <button type="button" class="seg-btn" data-theme-choice="system" id="theme-btn-system">System</button>
+                  <button type="button" class="seg-btn" data-theme-choice="dark">Dark</button>
+                  <button type="button" class="seg-btn" data-theme-choice="light">Light</button>
+                </div>
+              </fieldset>
+              <div>
+                <button type="button" class="btn btn-primary" id="btn-save-settings">Save Preferences</button>
+              </div>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <h2>Custom Watched Folders (Other Sources)</h2>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-add-custom-folder">+ Add Folder</button>
+            </div>
+            <p class="muted">Track extra directories holding binaries, AppImages, or portable tools.</p>
+            <div id="custom-sources-list" class="stack-gap"></div>
+          </article>
+        </div>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>Pending Package Updates</h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-check-updates">Check Updates (Pacman / AUR / Flatpak)</button>
+          </div>
+          <div id="updates-box" class="muted">Click "Check Updates" to query Pacman, Yay/AUR, and Flatpak repositories.</div>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <!-- NATIVE MODAL DIALOGS -->
+  <dialog id="pkg-detail-dialog" closedby="any" aria-labelledby="pkg-detail-title">
+    <div class="dialog-shell dialog-wide">
+      <div class="dialog-header">
+        <div>
+          <h1 id="pkg-detail-title" class="dialog-title">Package Details</h1>
+          <div id="pkg-detail-subtitle" class="muted"></div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-icon" id="pkg-detail-close" aria-label="Close">✕</button>
+      </div>
+      <div class="dialog-tabs" role="tablist" aria-label="Package details sections">
+        <button type="button" role="tab" id="dtab-overview" aria-selected="true" data-dtab="overview">Overview</button>
+        <button type="button" role="tab" id="dtab-graph" aria-selected="false" tabindex="-1" data-dtab="graph">Dependency Graph</button>
+        <button type="button" role="tab" id="dtab-bins" aria-selected="false" tabindex="-1" data-dtab="bins">Binaries &amp; Files</button>
+      </div>
+      <div class="dialog-body">
+        <div role="tabpanel" aria-labelledby="dtab-overview" id="dpanel-overview"></div>
+        <div role="tabpanel" aria-labelledby="dtab-graph" id="dpanel-graph" hidden></div>
+        <div role="tabpanel" aria-labelledby="dtab-bins" id="dpanel-bins" hidden></div>
+      </div>
+      <div class="dialog-footer" id="pkg-detail-footer"></div>
+    </div>
+  </dialog>
+
+  <dialog id="uninstall-dialog" closedby="any" aria-labelledby="uninstall-title">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <h1 id="uninstall-title" class="dialog-title">Confirm Uninstall</h1>
+        <button type="button" class="btn btn-ghost btn-icon" id="uninstall-x-close" aria-label="Close">✕</button>
+      </div>
+      <div class="dialog-body" id="uninstall-body"></div>
+      <form method="dialog" class="dialog-footer">
+        <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-danger" id="btn-confirm-uninstall">Uninstall</button>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="pacman-install-dialog" closedby="any" aria-labelledby="pacman-install-title">
+    <div class="dialog-shell dialog-wide">
+      <div class="dialog-header">
+        <h1 id="pacman-install-title" class="dialog-title">Search &amp; Install Pacman / AUR (Yay)</h1>
+        <button type="button" class="btn btn-ghost btn-icon" id="pacman-install-close" aria-label="Close">✕</button>
+      </div>
+      <div class="dialog-body">
+        <form id="pacman-search-form" class="input-action-row">
+          <label for="pacman-search-input" class="visually-hidden">Package search query</label>
+          <input type="search" id="pacman-search-input" class="input" placeholder="Search official repos & AUR (e.g. btop, fd, lazygit)..." autofocus>
+          <button type="submit" class="btn btn-primary">Search</button>
+        </form>
+        <div id="pacman-search-results" class="search-results-box"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="job-dialog" closedby="none" aria-labelledby="job-dialog-title">
+    <div class="dialog-shell dialog-wide">
+      <div class="dialog-header">
+        <h1 id="job-dialog-title" class="dialog-title">Running Task</h1>
+        <span class="status-pill" id="job-status-pill">Running</span>
+      </div>
+      <div class="dialog-body">
+        <div class="progress-track" id="job-progress-wrap" hidden>
+          <div class="progress-bar" id="job-progress-bar"></div>
+        </div>
+        <pre class="terminal-log" id="job-log-output"></pre>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn btn-primary" id="job-close-btn" disabled>Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="bin-rename-dialog" closedby="any" aria-labelledby="bin-rename-title">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <h1 id="bin-rename-title" class="dialog-title">Rename Bin Command</h1>
+        <button type="button" class="btn btn-ghost btn-icon" id="bin-rename-x" aria-label="Close">✕</button>
+      </div>
+      <form id="bin-rename-form" class="dialog-body">
+        <div class="field">
+          <label for="bin-rename-input">New command name</label>
+          <input type="text" id="bin-rename-input" class="input" required pattern="[A-Za-z0-9][A-Za-z0-9._+\-]{0,95}" autofocus>
+        </div>
+        <div class="dialog-footer">
+          <button type="button" class="btn btn-secondary" id="bin-rename-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">Rename</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- ACCESSIBLE PERSISTENT TOAST REGION -->
+  <div id="toast-region" class="toast-region" role="region" aria-label="Notifications"></div>
+  <div id="sr-announcer" class="visually-hidden" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
