@@ -33,6 +33,30 @@ def test_tracked_app_lifecycle(tmp_path: Path) -> None:
     assert all_items[0]["status"] == "uninstalled"
 
 
+def test_tracked_app_lookup_by_opt_and_desktop(tmp_path: Path) -> None:
+    db = Database(tmp_path / "lookup.db")
+    bin_p = str(tmp_path / "bin" / "tool")
+    opt_p = str(tmp_path / "opt" / "tool-1.0")
+    desk_p = str(tmp_path / "apps" / "tool.desktop")
+    app_id = db.add_tracked_app(
+        {
+            "name": "tool",
+            "bin_name": "tool",
+            "source_type": "curl",
+            "install_method": "opt_symlink",
+            "bin_path": bin_p,
+            "opt_dir": opt_p,
+            "desktop_file": desk_p,
+        }
+    )
+    assert db.get_tracked_by_bin_path(bin_p)["id"] == app_id
+    assert db.get_tracked_by_opt_dir(opt_p)["id"] == app_id
+    assert db.get_tracked_by_desktop_file(desk_p)["id"] == app_id
+    db.mark_tracked_uninstalled(app_id)
+    assert db.get_tracked_by_opt_dir(opt_p) is None
+    assert db.get_tracked_by_desktop_file(desk_p) is None
+
+
 def test_snapshot_diff_records_events(tmp_path: Path) -> None:
     db = Database(tmp_path / "snap.db")
     # Initial snapshot establishes baseline without noisy events

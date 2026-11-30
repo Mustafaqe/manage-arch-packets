@@ -470,12 +470,10 @@
     <div class="dialog-shell dialog-wide">
       <div class="dialog-header">
         <h1 id="job-dialog-title" class="dialog-title">Running Task</h1>
-        <span class="status-pill" id="job-status-pill">Running</span>
+        <span class="status-pill" id="job-status-pill" role="status" aria-live="polite">Running</span>
       </div>
       <div class="dialog-body">
-        <div class="progress-track" id="job-progress-wrap" hidden>
-          <div class="progress-bar" id="job-progress-bar"></div>
-        </div>
+        <progress class="job-progress" id="job-progress" max="100" aria-labelledby="job-dialog-title"></progress>
         <pre class="terminal-log" id="job-log-output"></pre>
       </div>
       <div class="dialog-footer">

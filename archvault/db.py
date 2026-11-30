@@ -180,13 +180,24 @@ class Database:
             row = conn.execute("SELECT * FROM tracked_apps WHERE id = ?", (app_id,)).fetchone()
         return self._row_to_tracked(row) if row else None
 
-    def get_tracked_by_bin_path(self, bin_path: str) -> dict[str, Any] | None:
+    def _get_tracked_by_column(self, column: str, value: str) -> dict[str, Any] | None:
+        if column not in {"bin_path", "opt_dir", "desktop_file"}:
+            raise ValueError(f"Unsupported tracked lookup column: {column}")
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM tracked_apps WHERE bin_path = ? AND status = 'installed' ORDER BY id DESC LIMIT 1",
-                (bin_path,),
+                f"SELECT * FROM tracked_apps WHERE {column} = ? AND status = 'installed' ORDER BY id DESC LIMIT 1",
+                (value,),
             ).fetchone()
         return self._row_to_tracked(row) if row else None
+
+    def get_tracked_by_bin_path(self, bin_path: str) -> dict[str, Any] | None:
+        return self._get_tracked_by_column("bin_path", bin_path)
+
+    def get_tracked_by_opt_dir(self, opt_dir: str) -> dict[str, Any] | None:
+        return self._get_tracked_by_column("opt_dir", opt_dir)
+
+    def get_tracked_by_desktop_file(self, desktop_file: str) -> dict[str, Any] | None:
+        return self._get_tracked_by_column("desktop_file", desktop_file)
 
     def update_tracked_app(self, app_id: int, updates: dict[str, Any]) -> None:
         allowed = {

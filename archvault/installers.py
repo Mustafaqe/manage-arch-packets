@@ -106,6 +106,11 @@ def move_to_trash(path: Path) -> Path:
 
 def _run_privileged(cmd: list[str], log_fn: Callable[[str], None] | None = None) -> tuple[int, str]:
     """Run a root-required command using pkexec."""
+    if not shutil.which("pkexec"):
+        msg = "pkexec not found on PATH; cannot escalate privileges."
+        if log_fn:
+            log_fn(msg)
+        return 127, msg
     full = ["pkexec", *cmd]
     if log_fn:
         log_fn(f"$ {' '.join(shlex.quote(c) for c in full)}")
@@ -297,6 +302,8 @@ class JobManager:
                     "logs": new_logs,
                 }
                 yield f"data: {json.dumps(payload)}\n\n"
+            elif cur_status == "running":
+                yield ": keepalive\n\n"
 
             if cur_status in ("done", "error"):
                 yield f"data: {json.dumps({'type': 'complete', 'status': cur_status, 'result': cur_result, 'error': cur_error})}\n\n"
@@ -984,15 +991,119 @@ def manage_bin_action(
     raise ValueError(f"Unknown bin action: {action}")
 
 
+def _resolve_tool_bin(tool: str, *fallbacks: Path) -> str | None:
+    """Locate a CLI tool on PATH or in known user toolchain fallback paths."""
+    found = shutil.which(tool)
+    if found:
+        return found
+    for fb in fallbacks:
+        if fb.is_file() and os.access(fb, os.X_OK):
+            return str(fb)
+    return None
+
+
+def _is_path_within(candidate: Path, parent: Path) -> bool:
+    """Return True if candidate equals parent or is located inside parent."""
+    try:
+        cand_res = candidate.resolve(strict=False)
+        parent_res = parent.resolve(strict=False)
+        return cand_res == parent_res or cand_res.is_relative_to(parent_res)
+    except OSError:
+        return False
+
+
+def _find_symlinks_into(bin_dir: Path, target: Path) -> list[Path]:
+    """Find symlinks in bin_dir that point to or inside target."""
+    if not bin_dir.is_dir():
+        return []
+    matches: list[Path] = []
+    target_str = str(target)
+    for entry in sorted(bin_dir.iterdir()):
+        if not entry.is_symlink():
+            continue
+        try:
+            raw_link = os.readlink(entry)
+            raw_target = Path(raw_link)
+            if not raw_target.is_absolute():
+                raw_target = entry.parent / raw_target
+            if (
+                str(raw_target) == target_str
+                or _is_path_within(raw_target, target)
+                or _is_path_within(entry, target)
+            ):
+                matches.append(entry)
+        except OSError:
+            continue
+    return matches
+
+
+def _npm_global_needs_root(npm_bin: str) -> bool:
+    """Check whether global npm uninstall requires privilege escalation."""
+    try:
+        res = subprocess.run([npm_bin, "prefix", "-g"], capture_output=True, text=True, check=False, timeout=5)
+        if res.returncode == 0 and res.stdout.strip():
+            prefix = Path(res.stdout.strip())
+            mod_dir = prefix / "lib" / "node_modules"
+            check_dir = mod_dir if mod_dir.exists() else prefix
+            return check_dir.exists() and not os.access(check_dir, os.W_OK)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def _dedupe_paths(paths: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in paths:
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _uninstall_venv_tool(
+    job: Job,
+    tool_cli: str,
+    fallbacks: tuple[Path, ...],
+    uninstall_args: list[str],
+    env_dir: Path,
+    trash: bool,
+) -> None:
+    """Uninstall a uv/pipx tool via CLI, falling back to direct venv/symlink cleanup."""
+    cli_bin = _resolve_tool_bin(tool_cli, *fallbacks)
+    ran_ok = False
+    rc = 0
+    if cli_bin:
+        rc = _stream_subprocess([cli_bin, *uninstall_args], job.push_log)
+        ran_ok = rc == 0 and not env_dir.exists()
+    if ran_ok:
+        return
+    if env_dir.is_dir() or env_dir.is_symlink():
+        reason = f"{tool_cli} CLI not found" if not cli_bin else f"{tool_cli} CLI failed (code {rc})"
+        job.push_log(f"{reason}; cleaning environment and bin symlinks directly...")
+        for link in _find_symlinks_into(LOCAL_BIN_DIR, env_dir):
+            _remove_path(link, trash=False, log_fn=job.push_log)
+        _remove_path(env_dir, trash=trash, log_fn=job.push_log)
+        return
+    if not cli_bin:
+        raise RuntimeError(f"{tool_cli} CLI not found and {env_dir} does not exist")
+    raise RuntimeError(f"{tool_cli} uninstall failed (code {rc})")
+
+
 def preview_uninstall(db: Database, source: str, item_id: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
     """Compute dry-run uninstall impact before modifying the system."""
     extra = extra or {}
     name = item_id.split(":", 1)[1] if ":" in item_id else item_id
 
     if source in ("pacman", "aur"):
+        if not name or name.startswith("-"):
+            raise ValueError(f"Invalid package name: {name!r}")
+        cascade = bool(extra.get("cascade"))
+        print_flags = "-Rcsp" if cascade else "-Rsp"
+        exec_flags = "-Rcns" if cascade else "-Rns"
         env = dict(os.environ, LC_ALL="C")
         res = subprocess.run(
-            ["pacman", "-Rsp", "--print-format", "%n|%v|%s", name],
+            ["pacman", print_flags, "--print-format", "%n|%v|%s", "--", name],
             env=env,
             capture_output=True,
             text=True,
@@ -1008,6 +1119,8 @@ def preview_uninstall(db: Database, source: str, item_id: str, extra: dict[str, 
         else:
             blocked_reasons = [l.strip() for l in (res.stderr or res.stdout).splitlines() if l.strip()]
 
+        blocked_text = "\n".join(blocked_reasons).lower()
+        dep_blocked = "could not satisfy dependencies" in blocked_text or "breaks dependency" in blocked_text
         is_critical = name in _CRITICAL_PACKAGES or any(a["name"] in _CRITICAL_PACKAGES for a in affected)
         return {
             "source": source,
@@ -1017,35 +1130,87 @@ def preview_uninstall(db: Database, source: str, item_id: str, extra: dict[str, 
             "blocked_reasons": blocked_reasons,
             "affected_packages": affected,
             "total_freed_bytes": sum(a["size_bytes"] for a in affected),
-            "command_preview": f"pkexec pacman -Rns --noconfirm {shlex.quote(name)}",
-            "supports_cascade": bool(blocked_reasons),
+            "command_preview": f"pkexec pacman {exec_flags} --noconfirm {shlex.quote(name)}",
+            "supports_cascade": bool(dep_blocked or cascade),
+            "cascade": cascade,
         }
 
     if source == "flatpak":
+        inst = extra.get("installation")
+        scope_flag = "--user " if inst == "user" else ("--system " if inst == "system" else "")
         return {
             "source": source,
             "name": name,
-            "command_preview": f"flatpak uninstall -y {shlex.quote(name)}",
+            "installation": inst if inst in ("user", "system") else "",
+            "command_preview": f"flatpak uninstall --noninteractive -y {scope_flag}{shlex.quote(name)}".strip(),
             "supports_delete_data": True,
         }
 
-    if source in ("cargo", "uv", "pipx", "npm"):
-        cmds = {
-            "cargo": f"cargo uninstall {shlex.quote(name)}",
-            "uv": f"uv tool uninstall {shlex.quote(name)}",
-            "pipx": f"pipx uninstall {shlex.quote(name)}",
-            "npm": f"npm uninstall -g {shlex.quote(name)}",
-        }
-        return {"source": source, "name": name, "command_preview": cmds[source]}
+    if source == "cargo":
+        if item_id.startswith("cargo-bin:"):
+            p = Path.home() / ".cargo" / "bin" / name
+            paths = _dedupe_paths([str(p), *[str(l) for l in _find_symlinks_into(LOCAL_BIN_DIR, p)]])
+            return {
+                "source": source,
+                "name": name,
+                "paths": paths,
+                "supports_trash": True,
+                "command_preview": f"Remove {', '.join(paths)}",
+            }
+        return {"source": source, "name": name, "command_preview": f"cargo uninstall {shlex.quote(name)}"}
 
-    if source == "go":
-        p = Path.home() / "go" / "bin" / name
+    if source == "uv":
+        tool_dir = Path.home() / ".local" / "share" / "uv" / "tools" / name
+        uv_bin = _resolve_tool_bin("uv", LOCAL_BIN_DIR / "uv", Path.home() / ".cargo" / "bin" / "uv")
+        if uv_bin:
+            return {
+                "source": source,
+                "name": name,
+                "paths": [str(tool_dir)] if tool_dir.exists() else [],
+                "command_preview": f"uv tool uninstall {shlex.quote(name)}",
+            }
+        paths = _dedupe_paths([str(tool_dir), *[str(l) for l in _find_symlinks_into(LOCAL_BIN_DIR, tool_dir)]])
         return {
             "source": source,
             "name": name,
-            "paths": [str(p)],
+            "paths": paths,
             "supports_trash": True,
-            "command_preview": f"Move {p} to Trash",
+            "command_preview": f"Remove {', '.join(paths)} (uv CLI not installed)",
+        }
+
+    if source == "pipx":
+        venv_dir = Path.home() / ".local" / "share" / "pipx" / "venvs" / name
+        pipx_bin = _resolve_tool_bin("pipx", LOCAL_BIN_DIR / "pipx")
+        if pipx_bin:
+            return {
+                "source": source,
+                "name": name,
+                "paths": [str(venv_dir)] if venv_dir.exists() else [],
+                "command_preview": f"pipx uninstall {shlex.quote(name)}",
+            }
+        paths = _dedupe_paths([str(venv_dir), *[str(l) for l in _find_symlinks_into(LOCAL_BIN_DIR, venv_dir)]])
+        return {
+            "source": source,
+            "name": name,
+            "paths": paths,
+            "supports_trash": True,
+            "command_preview": f"Remove {', '.join(paths)} (pipx CLI not installed)",
+        }
+
+    if source == "npm":
+        npm_bin = _resolve_tool_bin("npm")
+        prefix = "pkexec " if (npm_bin and _npm_global_needs_root(npm_bin)) else ""
+        return {"source": source, "name": name, "command_preview": f"{prefix}npm uninstall -g {shlex.quote(name)}"}
+
+    if source == "go":
+        p = Path.home() / "go" / "bin" / name
+        paths = _dedupe_paths([str(p), *[str(l) for l in _find_symlinks_into(LOCAL_BIN_DIR, p)]])
+        return {
+            "source": source,
+            "name": name,
+            "paths": paths,
+            "supports_trash": True,
+            "command_preview": f"Move {', '.join(paths)} to Trash",
         }
 
     if source in ("bin", "opt", "desktop"):
@@ -1053,12 +1218,26 @@ def preview_uninstall(db: Database, source: str, item_id: str, extra: dict[str, 
         if source == "desktop" and not target.is_absolute():
             target = LOCAL_APPS_DIR / name
         paths = [str(target)]
-        tracked = db.get_tracked_by_bin_path(str(target))
-        if tracked:
-            if tracked.get("opt_dir"):
-                paths.append(tracked["opt_dir"])
-            if tracked.get("desktop_file"):
-                paths.append(tracked["desktop_file"])
+        tracked: dict[str, Any] | None = None
+        if source == "bin":
+            tracked = db.get_tracked_by_bin_path(str(target))
+            if tracked:
+                if tracked.get("opt_dir"):
+                    paths.append(tracked["opt_dir"])
+                if tracked.get("desktop_file"):
+                    paths.append(tracked["desktop_file"])
+        elif source == "opt":
+            tracked = db.get_tracked_by_opt_dir(str(target))
+            if tracked:
+                if tracked.get("bin_path"):
+                    paths.append(tracked["bin_path"])
+                if tracked.get("desktop_file"):
+                    paths.append(tracked["desktop_file"])
+            for link in _find_symlinks_into(LOCAL_BIN_DIR, target):
+                paths.append(str(link))
+        else:
+            tracked = db.get_tracked_by_desktop_file(str(target))
+        paths = _dedupe_paths(paths)
         return {
             "source": source,
             "name": target.name,
@@ -1082,62 +1261,95 @@ def execute_uninstall_job(
     options = options or {}
     name = item_id.split(":", 1)[1] if ":" in item_id else item_id
     trash = bool(options.get("trash", db.get_settings().get("trash_on_remove", True)))
+    job.push_log(f"Starting uninstall for {source}: {name}", progress=10)
 
     if source in ("pacman", "aur"):
+        if not name or name.startswith("-"):
+            raise ValueError(f"Invalid package name: {name!r}")
         flags = "-Rcns" if options.get("cascade") else "-Rns"
-        rc, out = _run_privileged(["pacman", flags, "--noconfirm", name], log_fn=job.push_log)
+        rc, out = _run_privileged(["pacman", flags, "--noconfirm", "--", name], log_fn=job.push_log)
         if rc != 0:
-            raise RuntimeError(f"pacman exited with code {rc}")
+            if rc in (126, 127) and ("dismissed" in out.lower() or "authorization" in out.lower() or not out.strip()):
+                raise RuntimeError(f"Authentication cancelled or failed (pkexec exit {rc})")
+            err_lines = [ln.strip() for ln in out.splitlines() if ln.strip().lower().startswith("error:")]
+            raise RuntimeError(err_lines[-1] if err_lines else f"pacman exited with code {rc}")
         db.log_event("removed", source, name, details={"flags": flags})
         return {"removed": name, "source": source}
 
     if source == "flatpak":
-        cmd = ["flatpak", "uninstall", "-y"]
+        flatpak_bin = _resolve_tool_bin("flatpak")
+        if not flatpak_bin:
+            raise RuntimeError("flatpak CLI not found")
+        cmd = [flatpak_bin, "uninstall", "--noninteractive", "-y"]
+        inst = options.get("installation")
+        if inst == "user":
+            cmd.append("--user")
+        elif inst == "system":
+            cmd.append("--system")
         if options.get("delete_data"):
             cmd.append("--delete-data")
         cmd.append(name)
         rc = _stream_subprocess(cmd, job.push_log)
         if rc != 0:
             raise RuntimeError(f"flatpak uninstall failed (code {rc})")
-        db.log_event("removed", "flatpak", name)
+        db.log_event(
+            "removed",
+            "flatpak",
+            name,
+            details={"installation": inst or "", "delete_data": bool(options.get("delete_data"))},
+        )
         return {"removed": name, "source": "flatpak"}
 
     if source == "cargo":
         if item_id.startswith("cargo-bin:"):
             p = Path.home() / ".cargo" / "bin" / name
+            for link in _find_symlinks_into(LOCAL_BIN_DIR, p):
+                _remove_path(link, trash=False, log_fn=job.push_log)
             _remove_path(p, trash=trash, log_fn=job.push_log)
         else:
-            rc = _stream_subprocess(["cargo", "uninstall", name], job.push_log)
+            cargo_bin = _resolve_tool_bin("cargo", Path.home() / ".cargo" / "bin" / "cargo")
+            if not cargo_bin:
+                raise RuntimeError("cargo CLI not found")
+            rc = _stream_subprocess([cargo_bin, "uninstall", name], job.push_log)
             if rc != 0:
                 raise RuntimeError(f"cargo uninstall failed (code {rc})")
         db.log_event("removed", "cargo", name)
         return {"removed": name, "source": "cargo"}
 
     if source == "uv":
-        rc = _stream_subprocess(["uv", "tool", "uninstall", name], job.push_log)
-        if rc != 0:
-            raise RuntimeError(f"uv tool uninstall failed (code {rc})")
+        tool_dir = Path.home() / ".local" / "share" / "uv" / "tools" / name
+        _uninstall_venv_tool(
+            job,
+            tool_cli="uv",
+            fallbacks=(LOCAL_BIN_DIR / "uv", Path.home() / ".cargo" / "bin" / "uv"),
+            uninstall_args=["tool", "uninstall", name],
+            env_dir=tool_dir,
+            trash=trash,
+        )
         db.log_event("removed", "uv", name)
         return {"removed": name, "source": "uv"}
 
     if source == "pipx":
-        rc = _stream_subprocess(["pipx", "uninstall", name], job.push_log)
-        if rc != 0:
-            # Fallback if pipx fails due to broken python interpreter venv
-            venv_dir = Path.home() / ".local" / "share" / "pipx" / "venvs" / name
-            if venv_dir.is_dir():
-                job.push_log("pipx CLI failed (likely broken venv); cleaning venv and symlinks directly...")
-                for link in LOCAL_BIN_DIR.iterdir():
-                    if link.is_symlink() and str(venv_dir) in os.readlink(link):
-                        _remove_path(link, trash=False, log_fn=job.push_log)
-                _remove_path(venv_dir, trash=trash, log_fn=job.push_log)
-            else:
-                raise RuntimeError(f"pipx uninstall failed (code {rc})")
+        venv_dir = Path.home() / ".local" / "share" / "pipx" / "venvs" / name
+        _uninstall_venv_tool(
+            job,
+            tool_cli="pipx",
+            fallbacks=(LOCAL_BIN_DIR / "pipx",),
+            uninstall_args=["uninstall", name],
+            env_dir=venv_dir,
+            trash=trash,
+        )
         db.log_event("removed", "pipx", name)
         return {"removed": name, "source": "pipx"}
 
     if source == "npm":
-        rc = _stream_subprocess(["npm", "uninstall", "-g", name], job.push_log)
+        npm_bin = _resolve_tool_bin("npm")
+        if not npm_bin:
+            raise RuntimeError("npm CLI not found")
+        if _npm_global_needs_root(npm_bin):
+            rc, _ = _run_privileged([npm_bin, "uninstall", "-g", name], log_fn=job.push_log)
+        else:
+            rc = _stream_subprocess([npm_bin, "uninstall", "-g", name], job.push_log)
         if rc != 0:
             raise RuntimeError(f"npm uninstall failed (code {rc})")
         db.log_event("removed", "npm", name)
@@ -1145,11 +1357,9 @@ def execute_uninstall_job(
 
     if source == "go":
         p = Path.home() / "go" / "bin" / name
+        for link in _find_symlinks_into(LOCAL_BIN_DIR, p):
+            _remove_path(link, trash=False, log_fn=job.push_log)
         _remove_path(p, trash=trash, log_fn=job.push_log)
-        # Also remove symlink in ~/.local/bin if pointing there
-        lb = LOCAL_BIN_DIR / name
-        if lb.is_symlink() and Path(os.readlink(lb)) == p:
-            _remove_path(lb, trash=False, log_fn=job.push_log)
         db.log_event("removed", "go", name)
         return {"removed": name, "source": "go"}
 
@@ -1157,19 +1367,47 @@ def execute_uninstall_job(
         target = Path(name)
         if source == "desktop" and not target.is_absolute():
             target = LOCAL_APPS_DIR / name
-        tracked = db.get_tracked_by_bin_path(str(target))
-        _remove_path(target, trash=trash, log_fn=job.push_log)
-        if tracked:
-            if options.get("remove_opt", True) and tracked.get("opt_dir"):
-                opt_p = Path(tracked["opt_dir"])
-                if opt_p.exists():
-                    _remove_path(opt_p, trash=trash, log_fn=job.push_log)
-            if options.get("remove_desktop", True) and tracked.get("desktop_file"):
-                dp = Path(tracked["desktop_file"])
-                if dp.exists():
-                    _remove_path(dp, trash=trash, log_fn=job.push_log)
-            db.mark_tracked_uninstalled(tracked["id"])
-        db.log_event("bin_removed" if source == "bin" else "removed", source, target.name, details={"path": str(target), "trash": trash})
+
+        if source == "bin":
+            tracked = db.get_tracked_by_bin_path(str(target))
+            _remove_path(target, trash=trash, log_fn=job.push_log)
+            if tracked:
+                if options.get("remove_opt", True) and tracked.get("opt_dir"):
+                    opt_p = Path(tracked["opt_dir"])
+                    if opt_p.exists() or opt_p.is_symlink():
+                        _remove_path(opt_p, trash=trash, log_fn=job.push_log)
+                if options.get("remove_desktop", True) and tracked.get("desktop_file"):
+                    dp = Path(tracked["desktop_file"])
+                    if dp.exists() or dp.is_symlink():
+                        _remove_path(dp, trash=trash, log_fn=job.push_log)
+                db.mark_tracked_uninstalled(tracked["id"])
+        elif source == "opt":
+            tracked = db.get_tracked_by_opt_dir(str(target))
+            for link in _find_symlinks_into(LOCAL_BIN_DIR, target):
+                _remove_path(link, trash=False, log_fn=job.push_log)
+            _remove_path(target, trash=trash, log_fn=job.push_log)
+            if tracked:
+                if tracked.get("bin_path"):
+                    bp = Path(tracked["bin_path"])
+                    if bp.exists() or bp.is_symlink():
+                        _remove_path(bp, trash=trash, log_fn=job.push_log)
+                if options.get("remove_desktop", True) and tracked.get("desktop_file"):
+                    dp = Path(tracked["desktop_file"])
+                    if dp.exists() or dp.is_symlink():
+                        _remove_path(dp, trash=trash, log_fn=job.push_log)
+                db.mark_tracked_uninstalled(tracked["id"])
+        else:
+            tracked = db.get_tracked_by_desktop_file(str(target))
+            _remove_path(target, trash=trash, log_fn=job.push_log)
+            if tracked:
+                db.update_tracked_app(tracked["id"], {"desktop_file": ""})
+
+        db.log_event(
+            "bin_removed" if source == "bin" else "removed",
+            source,
+            target.name,
+            details={"path": str(target), "trash": trash},
+        )
         return {"removed": str(target), "source": source}
 
     raise ValueError(f"Unsupported uninstall source: {source}")

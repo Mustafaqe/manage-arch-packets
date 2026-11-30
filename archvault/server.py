@@ -46,19 +46,22 @@ def create_app(
     jobs = JobManager()
 
     cache_lock = threading.Lock()
-    inventory_cache: dict[str, Any] = {"data": None}
+    inventory_cache: dict[str, Any] = {"data": None, "gen": 0}
 
     def invalidate_cache() -> None:
         with cache_lock:
             inventory_cache["data"] = None
+            inventory_cache["gen"] += 1
 
     def get_inventory(refresh: bool = False) -> dict[str, Any]:
         with cache_lock:
             if not refresh and inventory_cache["data"] is not None:
                 return inventory_cache["data"]
+            start_gen = inventory_cache["gen"]
         data = scan_all(database, sync_snapshots=True)
         with cache_lock:
-            inventory_cache["data"] = data
+            if inventory_cache["gen"] == start_gen:
+                inventory_cache["data"] = data
         return data
 
     def start_cached_job(kind: str, title: str, fn: Callable[[Any], dict[str, Any] | None]) -> Any:
@@ -123,25 +126,35 @@ def create_app(
             row["date"]: dict(row) for row in pac["daily_counts"]
         }
         custom_totals = {"curl_download": 0, "curl_script": 0, "bin_added": 0, "bin_removed": 0, "detected_install": 0, "detected_remove": 0}
+        extra_removed = 0
         for ev in db_events:
             act = ev["action"]
             if act in custom_totals:
                 custom_totals[act] += 1
             day = ev["timestamp"][:10]
-            if not day:
-                continue
-            bucket = daily_map.setdefault(day, {"date": day, "installed": 0, "upgraded": 0, "removed": 0})
+            bucket = daily_map.setdefault(day, {"date": day, "installed": 0, "upgraded": 0, "removed": 0}) if day else None
             if act in ("curl_download", "curl_script", "bin_added", "detected_install"):
-                bucket["installed"] += 1
+                if bucket is not None:
+                    bucket["installed"] += 1
             elif act in ("bin_removed", "detected_remove"):
-                bucket["removed"] += 1
+                if bucket is not None:
+                    bucket["removed"] += 1
+            elif act == "removed" and ev["source"] not in ("pacman", "aur"):
+                extra_removed += 1
+                if bucket is not None:
+                    bucket["removed"] += 1
 
         daily_counts = [daily_map[k] for k in sorted(daily_map.keys())[-60:]]
+        merged_totals = {
+            **pac["totals"],
+            "removed": pac["totals"]["removed"] + extra_removed,
+            **custom_totals,
+        }
         return jsonify(
             {
                 "events": merged[:limit],
                 "daily_counts": daily_counts,
-                "totals": {**pac["totals"], **custom_totals},
+                "totals": merged_totals,
             }
         )
 
@@ -347,7 +360,8 @@ def create_app(
     def api_uninstall_preview() -> tuple[Response, int] | Response:
         body = request.get_json(silent=True) or {}
         try:
-            res = preview_uninstall(database, body["source"], body["id"])
+            extra = body.get("options") or body.get("extra") or {}
+            res = preview_uninstall(database, body["source"], body["id"], extra=extra)
             return jsonify(res)
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400

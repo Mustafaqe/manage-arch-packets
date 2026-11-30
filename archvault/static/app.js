@@ -157,6 +157,11 @@ function closeToast(toast) {
 }
 
 // ---------- Dialog Fallback & Reset ----------
+function openModalDialog(dialog) {
+  dialog.returnValue = "";
+  if (!dialog.open) dialog.showModal();
+}
+
 function setupDialogFallbacks() {
   if (!("closedBy" in HTMLDialogElement.prototype)) {
     for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
@@ -169,15 +174,9 @@ function setupDialogFallbacks() {
         pressedOutside = isOutside(e);
       });
       dialog.addEventListener("pointerup", (e) => {
-        if (pressedOutside && isOutside(e)) dialog.close();
+        if (pressedOutside && isOutside(e)) dialog.close("");
       });
     }
-  }
-
-  for (const dialog of document.querySelectorAll("dialog")) {
-    dialog.addEventListener("close", () => {
-      dialog.returnValue = "";
-    });
   }
 }
 
@@ -284,14 +283,14 @@ function switchView(viewName) {
 }
 
 // ---------- Data Loading ----------
-async function loadInventory(refresh = false) {
+async function loadInventory(refresh = false, { silent = false } = {}) {
   try {
     const data = await apiJson(`/api/inventory${refresh ? "?refresh=1" : ""}`);
     state.inventory = data;
     state.settings = data.settings || state.settings;
     syncSettingsUI();
     renderAllViews();
-    if (refresh) showToast("All sources rescanned.", "success");
+    if (refresh && !silent) showToast("All sources rescanned.", "success");
   } catch (err) {
     showToast(`Failed scanning packages: ${err.message}`, "error");
   }
@@ -306,6 +305,13 @@ async function loadHistory() {
   } catch (err) {
     showToast(`Failed loading history: ${err.message}`, "error");
   }
+}
+
+async function refreshAppState({ silent = true } = {}) {
+  await Promise.all([
+    loadInventory(true, { silent }),
+    loadHistory(),
+  ]);
 }
 
 function syncSettingsUI() {
@@ -324,6 +330,9 @@ function syncSettingsUI() {
 function renderAllViews() {
   if (!state.inventory) return;
   const items = state.inventory.items || [];
+  if (state.activeDetailItem) {
+    state.activeDetailItem = items.find((i) => i.id === state.activeDetailItem.id) || null;
+  }
   document.getElementById("nav-count-packages").textContent = String(items.length);
   document.getElementById("nav-count-bin").textContent = String(items.filter((i) => i.source === "bin").length);
 
@@ -959,162 +968,352 @@ function selectDetailTab(tabKey) {
 }
 
 // ---------- Uninstall Preview & Execution ----------
+let activeUninstallSession = null;
+let uninstallRequestSeq = 0;
+
+function formatCommandPreview(preview, session) {
+  if (preview.source === "flatpak" && session.deleteData && !preview.command_preview.includes("--delete-data")) {
+    return `${preview.command_preview} --delete-data`;
+  }
+  if (preview.supports_trash && preview.paths?.length && !session.trash) {
+    return `Permanently delete ${preview.paths.join(", ")}`;
+  }
+  return preview.command_preview;
+}
+
+function renderUninstallPreview(body, confirmBtn, preview, session, onReloadPreview) {
+  const nodes = [];
+  if (preview.is_critical) {
+    nodes.push(el("div", { class: "danger-banner", text: "⚠ WARNING: This is a core system package! Removing it may break your Arch Linux system." }));
+  }
+  if (preview.blocked && preview.blocked_reasons?.length) {
+    nodes.push(el("div", { class: "warning-banner" }, [
+      el("strong", { text: "Dependency constraint detected:" }),
+      ...preview.blocked_reasons.map((r) => el("div", { class: "mono", style: "font-size:0.8rem;margin-top:0.25rem", text: r })),
+    ]));
+  }
+  if (preview.affected_packages?.length) {
+    nodes.push(el("div", {}, [
+      el("strong", { text: `Packages to remove (${preview.affected_packages.length}, freeing ${formatBytes(preview.total_freed_bytes)}):` }),
+      el("div", { class: "pill-list", style: "margin-top:0.4rem" }, preview.affected_packages.map((p) => el("span", { class: "badge", text: `${p.name} ${p.version}` }))),
+    ]));
+  }
+  if (preview.paths?.length) {
+    nodes.push(el("div", {}, [
+      el("strong", { text: "Files / Directories to remove:" }),
+      ...preview.paths.map((p) => el("div", { class: "mono", style: "font-size:0.82rem;margin-top:0.2rem", text: p })),
+    ]));
+  }
+
+  const cmdCode = el("code", { text: formatCommandPreview(preview, session) });
+  nodes.push(el("div", {}, [el("span", { class: "muted", text: "Command: " }), cmdCode]));
+
+  if (preview.supports_cascade) {
+    const cascadeCheckbox = el("input", { type: "checkbox", id: "opt-cascade", checked: Boolean(session.cascade) });
+    cascadeCheckbox.addEventListener("change", () => {
+      session.cascade = cascadeCheckbox.checked;
+      confirmBtn.disabled = true;
+      onReloadPreview({ cascade: session.cascade });
+    });
+    nodes.push(el("label", { class: "checkbox-row" }, [cascadeCheckbox, el("span", { text: "Cascade remove dependent packages (-Rcns)" })]));
+  }
+
+  if (preview.supports_trash) {
+    const trashCheckbox = el("input", { type: "checkbox", checked: Boolean(session.trash) });
+    trashCheckbox.addEventListener("change", () => {
+      session.trash = trashCheckbox.checked;
+      cmdCode.textContent = formatCommandPreview(preview, session);
+    });
+    nodes.push(el("label", { class: "checkbox-row" }, [trashCheckbox, el("span", { text: "Move files to Freedesktop Trash (safer, recoverable)" })]));
+  }
+
+  if (preview.supports_delete_data) {
+    const deleteDataCheckbox = el("input", { type: "checkbox", checked: Boolean(session.deleteData) });
+    deleteDataCheckbox.addEventListener("change", () => {
+      session.deleteData = deleteDataCheckbox.checked;
+      cmdCode.textContent = formatCommandPreview(preview, session);
+    });
+    nodes.push(el("label", { class: "checkbox-row" }, [deleteDataCheckbox, el("span", { text: "Also delete Flatpak app user data" })]));
+  }
+
+  body.replaceChildren(...nodes);
+  confirmBtn.disabled = Boolean(preview.blocked && !session.cascade);
+}
+
+async function runUninstallSession(session) {
+  const { item } = session;
+  const options = {
+    cascade: Boolean(session.cascade),
+    trash: Boolean(session.trash),
+    delete_data: Boolean(session.deleteData),
+    installation: item.details?.installation || "",
+  };
+  let refreshed = false;
+  const refreshAfter = async () => {
+    if (refreshed) return;
+    refreshed = true;
+    if (state.activeDetailItem?.id === item.id) {
+      state.activeDetailItem = null;
+    }
+    await refreshAppState({ silent: true });
+  };
+
+  try {
+    const res = await apiJson("/api/uninstall/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: item.source, id: item.id, options }),
+    });
+    await trackJobModal(res.job_id, `Uninstalling ${item.name}`, {
+      onComplete: refreshAfter,
+    });
+    await refreshAfter();
+    showToast(`Uninstalled ${item.name}.`, "success");
+  } catch (err) {
+    await refreshAfter().catch(() => {});
+    showToast(`Uninstall failed: ${err.message}`, "error");
+  }
+}
+
+function setupUninstallDialog() {
+  const dialog = document.getElementById("uninstall-dialog");
+  const form = dialog.querySelector('form[method="dialog"]');
+
+  const consumeAndRun = (choice) => {
+    const session = activeUninstallSession;
+    activeUninstallSession = null;
+    if (session?.abortController) {
+      session.abortController.abort();
+    }
+    if (choice !== "confirm" || !session || !session.preview) return;
+    runUninstallSession(session);
+  };
+
+  document.getElementById("uninstall-x-close").addEventListener("click", () => {
+    dialog.close("");
+    consumeAndRun("");
+  });
+
+  if (form) {
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const choice = e.submitter?.value || "";
+      const session = activeUninstallSession;
+      activeUninstallSession = null;
+      if (session?.abortController) session.abortController.abort();
+      dialog.close("");
+      if (choice === "confirm" && session && session.preview) {
+        runUninstallSession(session);
+      }
+    });
+  }
+
+  dialog.addEventListener("close", () => {
+    const choice = dialog.returnValue;
+    dialog.returnValue = "";
+    consumeAndRun(choice);
+  });
+}
+
 async function openUninstallDialog(item) {
   const dialog = document.getElementById("uninstall-dialog");
   const body = document.getElementById("uninstall-body");
   const confirmBtn = document.getElementById("btn-confirm-uninstall");
+
+  if (activeUninstallSession?.abortController) {
+    activeUninstallSession.abortController.abort();
+  }
+  const reqId = ++uninstallRequestSeq;
+  const abortController = new AbortController();
+  const session = {
+    reqId,
+    item,
+    preview: null,
+    abortController,
+    cascade: false,
+    trash: Boolean(state.settings.trash_on_remove),
+    deleteData: false,
+  };
+  activeUninstallSession = session;
+
   document.getElementById("uninstall-title").textContent = `Uninstall ${item.name}`;
   body.replaceChildren(el("p", { class: "muted", text: "Calculating uninstall impact..." }));
   confirmBtn.disabled = true;
-  dialog.showModal();
+  openModalDialog(dialog);
 
-  try {
-    const preview = await apiJson("/api/uninstall/preview", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ source: item.source, id: item.id }),
-    });
-
-    const nodes = [];
-    if (preview.is_critical) {
-      nodes.push(el("div", { class: "danger-banner", text: "⚠ WARNING: This is a core system package! Removing it may break your Arch Linux system." }));
-    }
-    if (preview.blocked && preview.blocked_reasons?.length) {
-      nodes.push(el("div", { class: "warning-banner" }, [
-        el("strong", { text: "Dependency constraint detected:" }),
-        ...preview.blocked_reasons.map((r) => el("div", { class: "mono", style: "font-size:0.8rem;margin-top:0.25rem", text: r })),
-      ]));
-    }
-    if (preview.affected_packages?.length) {
-      nodes.push(el("div", {}, [
-        el("strong", { text: `Packages to remove (${preview.affected_packages.length}, freeing ${formatBytes(preview.total_freed_bytes)}):` }),
-        el("div", { class: "pill-list", style: "margin-top:0.4rem" }, preview.affected_packages.map((p) => el("span", { class: "badge", text: `${p.name} ${p.version}` }))),
-      ]));
-    }
-    if (preview.paths?.length) {
-      nodes.push(el("div", {}, [
-        el("strong", { text: "Files / Directories to remove:" }),
-        ...preview.paths.map((p) => el("div", { class: "mono", style: "font-size:0.82rem;margin-top:0.2rem", text: p })),
-      ]));
-    }
-
-    nodes.push(el("div", {}, [el("span", { class: "muted", text: "Command: " }), el("code", { text: preview.command_preview })]));
-
-    let cascadeCheckbox = null;
-    if (preview.supports_cascade) {
-      cascadeCheckbox = el("input", { type: "checkbox", id: "opt-cascade" });
-      nodes.push(el("label", { class: "checkbox-row" }, [cascadeCheckbox, el("span", { text: "Cascade remove dependent packages (-Rcns)" })]));
-    }
-
-    let trashCheckbox = null;
-    if (preview.supports_trash) {
-      trashCheckbox = el("input", { type: "checkbox", checked: Boolean(state.settings.trash_on_remove) });
-      nodes.push(el("label", { class: "checkbox-row" }, [trashCheckbox, el("span", { text: "Move files to Freedesktop Trash (safer, recoverable)" })]));
-    }
-
-    let deleteDataCheckbox = null;
-    if (preview.supports_delete_data) {
-      deleteDataCheckbox = el("input", { type: "checkbox" });
-      nodes.push(el("label", { class: "checkbox-row" }, [deleteDataCheckbox, el("span", { text: "Also delete Flatpak app user data" })]));
-    }
-
-    body.replaceChildren(...nodes);
-    confirmBtn.disabled = preview.blocked && !preview.supports_cascade;
-    if (cascadeCheckbox) {
-      cascadeCheckbox.addEventListener("change", () => {
-        confirmBtn.disabled = preview.blocked && !cascadeCheckbox.checked;
+  const loadPreview = async (extraOpts = {}) => {
+    try {
+      const preview = await apiJson("/api/uninstall/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: abortController.signal,
+        body: JSON.stringify({
+          source: item.source,
+          id: item.id,
+          options: {
+            installation: item.details?.installation || "",
+            ...extraOpts,
+          },
+        }),
       });
+      if (!activeUninstallSession || activeUninstallSession.reqId !== reqId) return;
+      session.preview = preview;
+      renderUninstallPreview(body, confirmBtn, preview, session, loadPreview);
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      if (!activeUninstallSession || activeUninstallSession.reqId !== reqId) return;
+      confirmBtn.disabled = true;
+      body.replaceChildren(el("div", { class: "danger-banner", text: err.message }));
     }
+  };
 
-    const onClose = async () => {
-      const choice = dialog.returnValue;
-      dialog.removeEventListener("close", onClose);
-      if (choice !== "confirm") return;
-      const options = {
-        cascade: Boolean(cascadeCheckbox?.checked),
-        trash: trashCheckbox ? trashCheckbox.checked : true,
-        delete_data: Boolean(deleteDataCheckbox?.checked),
-      };
-      try {
-        const res = await apiJson("/api/uninstall/execute", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ source: item.source, id: item.id, options }),
-        });
-        await trackJobModal(res.job_id, `Uninstalling ${item.name}`);
-        await loadInventory(false);
-        showToast(`Uninstalled ${item.name}.`, "success");
-      } catch (err) {
-        showToast(`Uninstall failed: ${err.message}`, "error");
-      }
-    };
-    dialog.addEventListener("close", onClose);
-  } catch (err) {
-    body.replaceChildren(el("div", { class: "danger-banner", text: err.message }));
-  }
+  await loadPreview();
 }
 
-// ---------- Job Progress Modal (SSE) ----------
-function trackJobModal(jobId, title) {
+// ---------- Job Progress Modal (SSE + Polling Fallback) ----------
+function trackJobModal(jobId, title, { onComplete = null } = {}) {
   return new Promise((resolve, reject) => {
     const dialog = document.getElementById("job-dialog");
     const titleEl = document.getElementById("job-dialog-title");
     const statusPill = document.getElementById("job-status-pill");
-    const progressWrap = document.getElementById("job-progress-wrap");
-    const progressBar = document.getElementById("job-progress-bar");
+    const progressEl = document.getElementById("job-progress");
     const logOut = document.getElementById("job-log-output");
     const closeBtn = document.getElementById("job-close-btn");
 
     titleEl.textContent = title;
     statusPill.textContent = "Running";
     statusPill.className = "status-pill";
-    progressWrap.hidden = true;
-    progressBar.style.width = "0%";
+    statusPill.style.color = "";
+    progressEl.removeAttribute("value");
     logOut.textContent = "";
     closeBtn.disabled = true;
-    dialog.showModal();
+    closeBtn.textContent = "Done";
+    openModalDialog(dialog);
 
     const es = new EventSource(`/api/jobs/${jobId}/stream`);
+    let seenLogs = 0;
+    let finished = false;
     let finalPayload = null;
+    let pollTimer = null;
+
+    const appendLogs = (lines) => {
+      if (!lines?.length) return;
+      logOut.textContent += (logOut.textContent ? "\n" : "") + lines.join("\n");
+      logOut.scrollTop = logOut.scrollHeight;
+      seenLogs += lines.length;
+    };
+
+    const completeJob = async (payload) => {
+      if (finished) return;
+      finished = true;
+      es.close();
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      finalPayload = payload;
+      progressEl.value = payload.status === "done" ? 100 : (progressEl.hasAttribute("value") ? Number(progressEl.value) : 0);
+
+      if (payload.status === "error" && payload.error && !logOut.textContent.includes(payload.error)) {
+        appendLogs([`[ERROR] ${payload.error}`]);
+      }
+
+      if (typeof onComplete === "function") {
+        statusPill.textContent = payload.status === "done" ? "Refreshing UI..." : "Failed — refreshing...";
+        statusPill.style.color = payload.status === "done" ? "var(--accent)" : "var(--danger)";
+        try {
+          await onComplete(payload);
+        } catch {
+          // Non-fatal: caller handles refresh errors via toast
+        }
+      }
+
+      if (payload.status === "done") {
+        statusPill.textContent = "Completed";
+        statusPill.style.color = "var(--success)";
+      } else {
+        statusPill.textContent = "Failed";
+        statusPill.style.color = "var(--danger)";
+      }
+      closeBtn.disabled = false;
+    };
+
+    const pollJobFallback = async () => {
+      if (finished) return;
+      try {
+        const snap = await apiJson(`/api/jobs/${jobId}`);
+        if (snap.logs?.length > seenLogs) {
+          appendLogs(snap.logs.slice(seenLogs));
+        }
+        if (typeof snap.progress === "number") {
+          progressEl.value = snap.progress;
+        }
+        if (snap.status === "done" || snap.status === "error") {
+          await completeJob(snap);
+          return;
+        }
+        pollTimer = setTimeout(pollJobFallback, 400);
+      } catch {
+        finished = true;
+        closeBtn.disabled = false;
+        statusPill.textContent = "Disconnected";
+        statusPill.style.color = "var(--danger)";
+        finalPayload = { status: "error", error: "Lost connection to job stream." };
+      }
+    };
 
     es.onmessage = (ev) => {
       const data = JSON.parse(ev.data);
       if (data.type === "update") {
-        if (data.logs?.length) {
-          logOut.textContent += (logOut.textContent ? "\n" : "") + data.logs.join("\n");
-          logOut.scrollTop = logOut.scrollHeight;
-        }
+        appendLogs(data.logs);
         if (typeof data.progress === "number") {
-          progressWrap.hidden = false;
-          progressBar.style.width = `${data.progress}%`;
+          progressEl.value = data.progress;
         }
       } else if (data.type === "complete") {
-        es.close();
-        closeBtn.disabled = false;
-        finalPayload = data;
-        if (data.status === "done") {
-          statusPill.textContent = "Completed";
-          statusPill.style.color = "var(--success)";
-        } else {
-          statusPill.textContent = "Failed";
-          statusPill.style.color = "var(--danger)";
-        }
+        completeJob(data);
+      } else if (data.type === "error") {
+        completeJob({ status: "error", error: data.error || "Job error" });
       }
     };
 
     es.onerror = () => {
       es.close();
-      closeBtn.disabled = false;
-      statusPill.textContent = "Disconnected";
+      if (!finished) {
+        pollJobFallback();
+      }
     };
 
-    const finish = () => {
-      closeBtn.removeEventListener("click", finish);
-      dialog.close();
+    let resolved = false;
+    const finishDialog = () => {
+      if (resolved) return;
+      resolved = true;
+      dialog.returnValue = "";
+      dialog.removeEventListener("cancel", onCancel);
+      dialog.removeEventListener("close", onDialogClose);
+      closeBtn.removeEventListener("click", onCloseBtn);
+      es.close();
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (dialog.open) dialog.close("");
       if (finalPayload?.status === "error") reject(new Error(finalPayload.error || "Task failed"));
       else resolve(finalPayload?.result || {});
     };
-    closeBtn.addEventListener("click", finish);
+
+    const onCancel = (e) => {
+      if (!finished) e.preventDefault();
+    };
+    const onCloseBtn = () => {
+      if (finished) finishDialog();
+    };
+    const onDialogClose = () => {
+      finishDialog();
+    };
+
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("close", onDialogClose);
+    closeBtn.addEventListener("click", onCloseBtn);
   });
 }
 
@@ -1279,7 +1478,7 @@ function renderCurlStagedInstaller(staged) {
           }),
         });
         showToast(`Installed '${res.cmd_name}' at ${res.bin_path}`, "success");
-        await loadInventory(false);
+        await refreshAppState({ silent: true });
         switchView("bin");
       } catch (err) {
         showToast(`Install failed: ${err.message}`, "error");
@@ -1345,8 +1544,10 @@ async function renderCurlScriptPreviewFlow(info) {
               extra_args: argsInput.value,
             }),
           });
-          const result = await trackJobModal(jobRes.job_id, `Running ${info.filename}`);
-          await loadInventory(false);
+          const result = await trackJobModal(jobRes.job_id, `Running ${info.filename}`, {
+            onComplete: () => refreshAppState({ silent: true }),
+          });
+          await refreshAppState({ silent: true });
           renderScriptPostRun(result);
         } catch (err) {
           showToast(`Script failed: ${err.message}`, "error");
@@ -1490,7 +1691,7 @@ function setupBinManager() {
       showToast(`Installed '${res.cmd_name}' into ${res.bin_path}`, "success");
       form.reset();
       syncSettingsUI();
-      await loadInventory(false);
+      await refreshAppState({ silent: true });
     } catch (err) {
       showToast(`Bin install failed: ${err.message}`, "error");
     }
@@ -1550,7 +1751,7 @@ async function runBinAction(binPath, action, extra = {}) {
     body: JSON.stringify({ bin_path: binPath, action, ...extra }),
   });
   showToast(res.message || "Updated bin entry.", "success");
-  await loadInventory(false);
+  await refreshAppState({ silent: true });
 }
 
 function renderBinView() {
@@ -1828,8 +2029,10 @@ function setupSettingsAndModals() {
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ name: r.name, repo: r.repo }),
                   });
-                  await trackJobModal(j.job_id, `Installing ${r.name}`);
-                  await loadInventory(false);
+                  await trackJobModal(j.job_id, `Installing ${r.name}`, {
+                    onComplete: () => refreshAppState({ silent: true }),
+                  });
+                  await refreshAppState({ silent: true });
                   showToast(`Installed ${r.name}`, "success");
                 } catch (err) {
                   showToast(`Install failed: ${err.message}`, "error");
@@ -1848,17 +2051,19 @@ function setupSettingsAndModals() {
   document.getElementById("btn-clean-orphans").addEventListener("click", async () => {
     try {
       const res = await apiJson("/api/pacman/clean-orphans", { method: "POST" });
-      await trackJobModal(res.job_id, "Cleaning Pacman Orphans");
-      await loadInventory(false);
+      await trackJobModal(res.job_id, "Cleaning Pacman Orphans", {
+        onComplete: () => refreshAppState({ silent: true }),
+      });
+      await refreshAppState({ silent: true });
       showToast("Orphan packages cleaned.", "success");
     } catch (err) {
       showToast(`Orphan cleanup failed: ${err.message}`, "error");
     }
   });
 
-  // Detail modal tabs + close + uninstall X close
-  document.getElementById("pkg-detail-close").addEventListener("click", () => document.getElementById("pkg-detail-dialog").close());
-  document.getElementById("uninstall-x-close").addEventListener("click", () => document.getElementById("uninstall-dialog").close());
+  // Detail modal tabs + close + uninstall dialog controller
+  document.getElementById("pkg-detail-close").addEventListener("click", () => document.getElementById("pkg-detail-dialog").close(""));
+  setupUninstallDialog();
   const dTabs = [...document.querySelectorAll('.dialog-tabs [role="tab"]')];
   dTabs.forEach((tab, idx) => {
     tab.addEventListener("click", () => selectDetailTab(tab.dataset.dtab));
@@ -1894,7 +2099,7 @@ function wireInteractions() {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
   }
   document.getElementById("btn-quick-put-bin").addEventListener("click", () => switchView("bin"));
-  document.getElementById("btn-global-refresh").addEventListener("click", () => loadInventory(true));
+  document.getElementById("btn-global-refresh").addEventListener("click", () => refreshAppState({ silent: false }));
 
   document.getElementById("pkg-search").addEventListener("input", (e) => {
     state.pkgQuery = e.target.value;
